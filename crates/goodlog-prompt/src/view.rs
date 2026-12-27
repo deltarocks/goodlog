@@ -18,7 +18,7 @@ struct Fit {
 	choices: usize,
 }
 
-const FITS: [Fit; 5] = [
+const FITS: [Fit; 7] = [
 	Fit {
 		framed: true,
 		spaced: true,
@@ -58,6 +58,22 @@ const FITS: [Fit; 5] = [
 		boxed_input: false,
 		buttons: false,
 		choices: 3,
+	},
+	Fit {
+		framed: false,
+		spaced: false,
+		boxed_details: false,
+		boxed_input: false,
+		buttons: false,
+		choices: 2,
+	},
+	Fit {
+		framed: false,
+		spaced: false,
+		boxed_details: false,
+		boxed_input: false,
+		buttons: false,
+		choices: 1,
 	},
 ];
 
@@ -299,16 +315,26 @@ fn lines(
 			.min(MAX_LABEL.min(table_inner / 3));
 		let val_w = table_inner.saturating_sub(label_w + 2).max(4);
 
-		// Build all wrapped detail lines without truncation.
+		// Build all wrapped detail lines without truncation (neither labels nor values are cut).
 		let mut all_detail_rows: Vec<(String, String)> = Vec::new();
 		for (name, value) in &form.details {
-			let mut name_text = ellipsis(name, label_w);
+			let mut names = if label_w > 0 {
+				wrap(name, label_w, usize::MAX)
+			} else {
+				Vec::new()
+			};
+			if names.is_empty() {
+				names.push(String::new());
+			}
 			let mut values = wrap(value, val_w, usize::MAX);
 			if values.is_empty() {
 				values.push(String::new());
 			}
-			for val_line in values {
-				all_detail_rows.push((std::mem::take(&mut name_text), val_line));
+			let needed = names.len().max(values.len());
+			for i in 0..needed {
+				let n = names.get(i).cloned().unwrap_or_default();
+				let v = values.get(i).cloned().unwrap_or_default();
+				all_detail_rows.push((n, v));
 			}
 		}
 
@@ -414,40 +440,64 @@ fn lines(
 				.min(variants.len().saturating_sub(fit.choices));
 			let shown_variants = variants.iter().enumerate().skip(first).take(fit.choices);
 			let no_color = p.mode == ColorMode::None;
+			// Wrap every visible choice in full (never truncate with ellipsis); if the wrapped
+			// selected choice cannot fit in `size.rows`, `render()` refuses to ask via `too_small`.
+			let label_room = if no_color {
+				inner.saturating_sub(6)
+			} else {
+				inner.saturating_sub(5)
+			}
+			.max(4);
 
 			for (index, variant) in shown_variants {
 				let is_sel = index == form.selected;
+				let mut wrapped = wrap(variant, label_room, usize::MAX);
+				if wrapped.is_empty() {
+					wrapped.push(String::new());
+				}
 				if is_sel {
-					let label_room = inner.saturating_sub(5);
-					let text = ellipsis(variant, label_room);
-					let mut row = Line::default();
-					if no_color {
-						let marker = "\u{2503} \u{25b8} ";
-						let label_room = inner.saturating_sub(6);
-						let text = ellipsis(variant, label_room);
-						let gap = inner.saturating_sub(4 + width(&text) + 2);
-						row.push(marker);
-						row.push(&text);
-						row.push(&" ".repeat(gap));
-						row.push("\u{2713} ");
-					} else {
-						let gap = inner.saturating_sub(2 + width(&text) + 2);
-						row.push_styled(p.selected_bar, "\u{2503}");
-						row.push_styled(p.selected_row, " ");
-						row.push_styled(p.selected_row, &text);
-						if gap > 0 {
-							row.push_styled(p.selected_row, &" ".repeat(gap));
+					for (line_idx, seg) in wrapped.iter().enumerate() {
+						let mut row = Line::default();
+						if no_color {
+							let marker = if line_idx == 0 {
+								"\u{2503} \u{25b8} "
+							} else {
+								"\u{2503}   "
+							};
+							row.push(marker);
+							row.push(seg);
+							if line_idx == 0 {
+								let gap = inner.saturating_sub(4 + width(seg) + 2);
+								row.push(&" ".repeat(gap));
+								row.push("\u{2713} ");
+							}
+						} else {
+							row.push_styled(p.selected_bar, "\u{2503}");
+							row.push_styled(p.selected_row, " ");
+							row.push_styled(p.selected_row, seg);
+							if line_idx == 0 {
+								let gap = inner.saturating_sub(2 + width(seg) + 2);
+								if gap > 0 {
+									row.push_styled(p.selected_row, &" ".repeat(gap));
+								}
+								row.push_styled(p.selected_check, "\u{2713}");
+								row.push_styled(p.selected_row, " ");
+							} else {
+								let gap = inner.saturating_sub(2 + width(seg));
+								if gap > 0 {
+									row.push_styled(p.selected_row, &" ".repeat(gap));
+								}
+							}
 						}
-						row.push_styled(p.selected_check, "\u{2713}");
-						row.push_styled(p.selected_row, " ");
+						push_row(&mut out, row);
 					}
-					push_row(&mut out, row);
 				} else {
 					let prefix = if no_color { "    " } else { "  " };
-					let text = ellipsis(variant, inner.saturating_sub(prefix.len()));
-					let mut row = Line::default();
-					row.push(prefix).push(&text);
-					push_row(&mut out, row);
+					for seg in &wrapped {
+						let mut row = Line::default();
+						row.push(prefix).push(seg);
+						push_row(&mut out, row);
+					}
 				}
 			}
 
@@ -901,6 +951,71 @@ mod tests {
 
 		// When the terminal is too short to show them whole, refuse to ask rather than truncating.
 		assert!(plain(&mut form, 54, 10, ColorMode::None).is_none());
+	}
+
+	#[test]
+	fn long_choices_differing_only_at_the_end_are_never_truncated() {
+		let shared = "Allow remote host prod-eu-01.delta.rocks to run deployment action with elevated permissions on ";
+		let safe = format!("{shared}staging-safe");
+		let danger = format!("{shared}prod-wipe-all");
+		let prompt = Prompt {
+			source: vec!["ssh host: prod-eu-01".to_owned(), "polkit".to_owned()],
+			title: "Choose action".to_owned(),
+			message: "Select what to allow:".to_owned(),
+			details: vec![],
+		};
+		let mut form = Form::new(&prompt, Question::Choice(vec![safe, danger]));
+
+		// At 56 cols each choice wraps across multiple lines; BOTH endings must be shown in full.
+		let wide_enough = plain(&mut form, 56, 26, ColorMode::TrueColor)
+			.expect("fits at 56x26")
+			.join("\n");
+		assert!(
+			wide_enough.contains("staging-safe") && wide_enough.contains("prod-wipe-all"),
+			"choices truncated:\n{wide_enough}"
+		);
+		assert!(!wide_enough.contains('\u{2026}'), "{wide_enough}");
+
+		// At a tighter height (9 rows) where only one 3-line wrapped choice fits, the selected
+		// choice is shown in full, and moving Down reveals the second choice in full.
+		let tight_first = plain(&mut form, 56, 9, ColorMode::None)
+			.expect("fits selected choice at 56x9")
+			.join("\n");
+		assert!(tight_first.contains("staging-safe"), "{tight_first}");
+		assert!(!tight_first.contains("prod-wipe-all"), "{tight_first}");
+
+		form.press(Key::Down);
+		let tight_second = plain(&mut form, 56, 9, ColorMode::None)
+			.expect("fits second choice at 56x9")
+			.join("\n");
+		assert!(tight_second.contains("prod-wipe-all"), "{tight_second}");
+		assert!(!tight_second.contains("staging-safe"), "{tight_second}");
+
+		// When even the single selected wrapped choice cannot fit, refuse to ask (Confirm blocked).
+		assert!(plain(&mut form, 56, 6, ColorMode::None).is_none());
+	}
+
+	#[test]
+	fn long_detail_label_is_never_truncated() {
+		let prompt = Prompt {
+			title: "Authorize".to_owned(),
+			details: vec![(
+				"Remote Authorization TARGET_LABEL_END".to_owned(),
+				"db-prod-01".to_owned(),
+			)],
+			..Prompt::default()
+		};
+		let mut form = Form::new(
+			&prompt,
+			Question::Choice(vec!["No".to_owned(), "Yes".to_owned()]),
+		);
+		let frame = plain(&mut form, 60, 24, ColorMode::None)
+			.expect("fits")
+			.join("\n");
+		assert!(
+			frame.contains("TARGET_LABEL_END") && frame.contains("db-prod-01"),
+			"detail label truncated:\n{frame}"
+		);
 	}
 
 	#[test]
