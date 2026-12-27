@@ -59,11 +59,11 @@ generically, with no tool-specific hooks:
 |Endpoints
 |Use `on` (or `host` / `builder`) for build location (`@build-01`), and `from` / `to` for transfers (`cache → build-02`, `← cache`, `→ attic`). When a span has no other identifying field, the endpoint becomes its identity.
 
-|Failures
-|Emit an `ERROR` event inside the span or record a non-empty `error` field. The span turns red, keeps its live bar while open, and stays pinned in the tree after closing until the session finishes.
+|Failures & retries
+|Emit an `ERROR` event inside the span or record a non-empty `error` field. The span turns red, keeps its live bar while open, and stays pinned in the tree after closing until the session finishes. In the progress tree, long `error` reasons shorten embedded `/nix/store/<hash>-name` paths to `name` and truncate with `…` to fit the row while log lines keep the full reason. Failure counts track distinct innermost root causes: an enclosing parent (or `follows_from` dependent) whose inner span already failed is not counted again. If a later span for the same `(span_name, identifying_value)` (or an unnamed span carrying `attempt = N`) succeeds, the superseded failed attempt is unpinned and removed from the failure count.
 
 |Skipped & cancelled
-|Spans that never start (because a `follows_from` dependency failed/skipped, or because they close without ever being entered) are marked skipped (`⊘ … · skipped`) and counted separately as `N skipped` rather than done (`✓`). Record `cancelled = true` (or `canceled = true`, pre-declared with `tracing::field::Empty` if recorded later) to mark a span explicitly cancelled (`⊘ … · cancelled`), also counted under skipped rather than done or failed.
+|A span that closes without ever starting (never entered) shows as skipped (`⊘ … · skipped`) and counts separately under `N skipped` rather than done (`✓`). Provisional blocked state (`◇ … · blocked` while still open, becoming `skipped` only if the span later closes unstarted) propagates across `follows_from` dependents *only* from real failures (`error` / `ERROR` event) or explicit cancellations (`cancelled = true` / `canceled = true`, pre-declared with `tracing::field::Empty` if recorded dynamically) — never when an unstarted span closes cleanly without an error or cancellation (such as work already satisfied elsewhere). If a provisionally blocked span starts after all (for example, a fallback build on another host), it becomes running and clears the blocked state on any open dependents above it. Explicitly cancelled spans show `⊘ … · cancelled` and count under skipped rather than done or failed.
 
 |Fallback links
 |When a producer cannot hold a `Span` handle to the dependent, `needed_by` (or `dep_of`) links the span visually under a live span with that identity, and `chain = "a > b"` shows a compact inline breadcrumb. Prefer `follows_from` whenever both spans exist in the same process.

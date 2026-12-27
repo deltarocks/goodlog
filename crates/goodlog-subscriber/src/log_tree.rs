@@ -61,8 +61,12 @@ struct SpanData {
 	entered: OnceLock<Instant>,
 	opened: AtomicBool,
 	failed: AtomicBool,
+	has_failed_child: AtomicBool,
 	cancelled: AtomicBool,
 	inside: Mutex<Vec<Tally>>,
+	/// Innermost failed subjects `(span_name, value)` recorded under this span so a succeeding
+	/// retry of the same subject can decrement `Tally::failed`.
+	failed_subjects: Mutex<Vec<(String, String)>>,
 	skipped: AtomicUsize,
 	transferred_bytes: AtomicU64,
 }
@@ -323,12 +327,14 @@ where
 		let label = Label::new(span.name(), fields.rest);
 		span.extensions_mut().insert(SpanData {
 			failed: AtomicBool::new(label.failed()),
+			has_failed_child: AtomicBool::new(false),
 			cancelled: AtomicBool::new(label.cancelled()),
 			label: Mutex::new(label),
 			created: Instant::now(),
 			entered: OnceLock::new(),
 			opened: AtomicBool::new(false),
 			inside: Mutex::default(),
+			failed_subjects: Mutex::default(),
 			skipped: AtomicUsize::new(0),
 			transferred_bytes: AtomicU64::new(0),
 		});
@@ -472,9 +478,16 @@ where
 			return;
 		};
 		let failed = data.failed.load(Ordering::Relaxed);
+		let has_failed_child = data.has_failed_child.load(Ordering::Relaxed);
 		let cancelled = data.cancelled.load(Ordering::Relaxed);
 		let label = data.label();
 		let inside = std::mem::take(&mut *data.inside.lock().unwrap_or_else(|e| e.into_inner()));
+		let mut own_failed_subjects = std::mem::take(
+			&mut *data
+				.failed_subjects
+				.lock()
+				.unwrap_or_else(|e| e.into_inner()),
+		);
 		let child_skipped = data.skipped.load(Ordering::Relaxed);
 		let own_bytes = extensions
 			.get::<Arc<TransferredBytes>>()
@@ -488,14 +501,27 @@ where
 			&& let Some(parent_data) = parent.extensions().get::<SpanData>()
 		{
 			let mut tallies = parent_data.inside.lock().unwrap_or_else(|e| e.into_inner());
+			let mut parent_failed = parent_data
+				.failed_subjects
+				.lock()
+				.unwrap_or_else(|e| e.into_inner());
 			if skipped {
 				parent_data.skipped.fetch_add(1, Ordering::Relaxed);
+			} else if failed {
+				// Count only innermost failures so an enclosing parent does not inflate the count.
+				let count_failure = usize::from(!has_failed_child);
+				parent_data.has_failed_child.store(true, Ordering::Relaxed);
+				add_tally(&mut tallies, label.name(), 1, count_failure);
+				if count_failure > 0 && (!label.value().is_empty() || label.has_attempt()) {
+					own_failed_subjects.push((label.name().to_owned(), label.value().to_owned()));
+				}
 			} else {
-				add_tally(&mut tallies, label.name(), 1, failed.into());
+				add_tally(&mut tallies, label.name(), 1, 0);
 			}
 			for tally in &inside {
 				add_tally(&mut tallies, &tally.name, tally.ended, tally.failed);
 			}
+			parent_failed.extend(own_failed_subjects);
 			if child_skipped > 0 {
 				parent_data
 					.skipped
@@ -505,6 +531,30 @@ where
 				parent_data
 					.transferred_bytes
 					.fetch_add(total_bytes, Ordering::Relaxed);
+			}
+		}
+		// If a retry of the same subject succeeded, walk ancestors to clear any earlier failed
+		// attempt recorded under an enclosing scope (e.g. a sibling retry subtree).
+		if !failed && !skipped && (!label.value().is_empty() || label.has_attempt()) {
+			let subject = (label.name().to_owned(), label.value().to_owned());
+			for ancestor in span.scope().skip(1) {
+				let ext = ancestor.extensions();
+				let Some(anc_data) = ext.get::<SpanData>() else {
+					continue;
+				};
+				let mut anc_failed = anc_data
+					.failed_subjects
+					.lock()
+					.unwrap_or_else(|e| e.into_inner());
+				let before = anc_failed.len();
+				anc_failed.retain(|s| s != &subject);
+				let recovered = before - anc_failed.len();
+				if recovered > 0 {
+					let mut anc_tallies = anc_data.inside.lock().unwrap_or_else(|e| e.into_inner());
+					if let Some(tally) = anc_tallies.iter_mut().find(|t| t.name == label.name()) {
+						tally.failed = tally.failed.saturating_sub(recovered);
+					}
+				}
 			}
 		}
 		if !data.opened.load(Ordering::Relaxed) {
@@ -856,6 +906,45 @@ mod tests {
 				&& !last.contains("activating")
 				&& !last.contains("building"),
 			"expected 2 skipped in parent summary without counting them as done, got:\n{text}"
+		);
+	}
+
+	#[test]
+	fn nested_failures_count_innermost_only_and_retry_clears_failure_in_summary() {
+		let text = capture(ColorMode::None, Some(140), || {
+			let deploy = info_span!("deploying", host = "db-1");
+			deploy.in_scope(|| info!("start"));
+			// Attempt 1: outer copying + inner transferring both fail -> only innermost counted.
+			{
+				let copy1 = info_span!(
+					parent: &deploy,
+					"copying",
+					what = "inputs",
+					error = "copy failed"
+				);
+				let tx1 = info_span!(
+					parent: &copy1,
+					"transferring",
+					name = "glibc-2.42",
+					error = "refused"
+				);
+				tx1.in_scope(|| ());
+				drop(tx1);
+				drop(copy1);
+			}
+			// Attempt 2: retry transferring glibc-2.42 succeeds -> recovers the failed count!
+			{
+				let copy2 = info_span!(parent: &deploy, "copying", what = "inputs");
+				let tx2 = info_span!(parent: &copy2, "transferring", name = "glibc-2.42");
+				tx2.in_scope(|| ());
+				drop(tx2);
+				drop(copy2);
+			}
+		});
+		let last = text.lines().last().unwrap();
+		assert!(
+			!last.contains("failed"),
+			"recovered retry should not leave failed count in closing summary:\n{text}"
 		);
 	}
 }

@@ -56,6 +56,7 @@ pub struct Label {
 	unit: Unit,
 	failed: bool,
 	cancelled: bool,
+	has_attempt: bool,
 }
 
 impl Label {
@@ -84,6 +85,9 @@ impl Label {
 			let value = plain(&raw_value);
 			if key == "error" && !value.is_empty() {
 				self.failed = true;
+			}
+			if key == "attempt" && !value.is_empty() {
+				self.has_attempt = true;
 			}
 			if key == "cancelled" || key == "canceled" {
 				if value.eq_ignore_ascii_case("true") {
@@ -170,6 +174,19 @@ impl Label {
 
 	pub fn cancelled(&self) -> bool {
 		self.cancelled
+	}
+
+	pub fn has_attempt(&self) -> bool {
+		self.has_attempt
+	}
+
+	/// The full recorded `error` field, if non-empty.
+	pub fn error(&self) -> Option<&str> {
+		self.rest
+			.iter()
+			.rev()
+			.find(|(k, v)| k == "error" && !v.is_empty())
+			.map(|(_, v)| v.as_str())
 	}
 
 	pub fn dep_link(&self) -> Option<&str> {
@@ -294,6 +311,43 @@ fn short(value: &str) -> &str {
 	name.strip_suffix(".drv").unwrap_or(name)
 }
 
+/// Shortens any `/nix/store/<32-char-hash>-name` substrings inside a status message (such as a
+/// failure reason in the progress tree) to `name`, collapsing newlines into single spaces.
+pub fn shorten_store_paths(text: &str) -> String {
+	let mut out = String::with_capacity(text.len());
+	let mut rest = text;
+	while let Some(at) = rest.find(STORE) {
+		out.push_str(&rest[..at]);
+		let after_prefix = &rest[at + STORE.len()..];
+		let bytes = after_prefix.as_bytes();
+		if bytes.len() >= HASH
+			&& bytes[HASH - 1] == b'-'
+			&& bytes[..HASH - 1].iter().all(u8::is_ascii_alphanumeric)
+		{
+			rest = &after_prefix[HASH..];
+		} else {
+			out.push_str(STORE);
+			rest = after_prefix;
+		}
+	}
+	out.push_str(rest);
+	// Collapse newlines/tabs into single spaces so status reasons stay one crisp line.
+	let mut single = String::with_capacity(out.len());
+	let mut prev_space = false;
+	for ch in out.chars() {
+		if ch.is_whitespace() {
+			if !prev_space && !single.is_empty() {
+				single.push(' ');
+				prev_space = true;
+			}
+		} else {
+			single.push(ch);
+			prev_space = false;
+		}
+	}
+	single.trim_end().to_owned()
+}
+
 /// Formats `key=value` pairs with calm muted keys and clean quoting.
 pub fn format_fields(p: Palette, fields: &[(String, String)]) -> String {
 	let mut out = String::new();
@@ -374,5 +428,11 @@ mod tests {
 		assert_eq!(c.value(), "db-1");
 		c.record(vec![("cancelled".to_owned(), "true".to_owned())]);
 		assert!(c.cancelled());
+
+		let err = "failed copying /nix/store/0123456789abcdef0123456789abcdef-openssl-3.6.0.tar.gz\nto build-02";
+		assert_eq!(
+			super::shorten_store_paths(err),
+			"failed copying openssl-3.6.0.tar.gz to build-02"
+		);
 	}
 }

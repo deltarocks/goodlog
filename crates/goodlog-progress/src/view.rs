@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+use goodlog_terminal::label::shorten_store_paths;
 use goodlog_terminal::style::Palette;
 use goodlog_terminal::text::{ellipsis, width};
 use goodlog_terminal::{Line, Size};
@@ -686,18 +687,33 @@ fn bar_line(
 	let label_line = bar.label.render_line(p, name_style, val_style, label_cap);
 	let mut rem = left_budget.saturating_sub(label_line.width());
 
-	// Message: `waiting for N` when waiting, `cancelled` / `skipped` when skipped, otherwise news.
+	// Message:
+	// - Failed: shortened `error` field (stripping /nix/store/<hash>- prefixes) truncated with `…`
+	//   so long copy/build errors never vanish from the red row; falls back to news.
+	// - Waiting: `waiting for N` while live deps remain, `blocked` provisionally if a dep failed.
+	// - Skipped: `cancelled` or `skipped`.
+	let mut shown_error_as_msg = false;
 	let raw_msg = match state {
+		State::Failed => {
+			if let Some(err) = bar.label.error() {
+				shown_error_as_msg = true;
+				shorten_store_paths(err)
+			} else {
+				news(bar).to_owned()
+			}
+		}
 		State::Waiting => {
-			if bar.waits_for.is_empty() {
+			if !bar.waits_for.is_empty() {
+				format!("waiting for {}", bar.waits_for.len())
+			} else if bar.dep_failed {
+				"blocked".to_owned()
+			} else {
 				let msg = news(bar);
 				if msg.is_empty() {
 					"waiting".to_owned()
 				} else {
 					msg.to_owned()
 				}
-			} else {
-				format!("waiting for {}", bar.waits_for.len())
 			}
 		}
 		State::Skipped => {
@@ -708,7 +724,7 @@ fn bar_line(
 			}
 		}
 		State::Done => String::new(),
-		_ => news(bar).to_owned(),
+		State::Running => news(bar).to_owned(),
 	};
 	let msg_text = if !raw_msg.is_empty() && rem >= 5 {
 		let cap = if (!also_for.is_empty() || inline_chain.is_some()) && rem > 24 {
@@ -747,10 +763,10 @@ fn bar_line(
 		}
 	});
 
-	// Remaining structured fields.
+	// Remaining structured fields (skip `error` if already rendered as the failure message).
 	let mut extras_drawn: Vec<(&str, &str)> = Vec::new();
 	for (k, v) in bar.label.rest() {
-		if v.is_empty() {
+		if v.is_empty() || (shown_error_as_msg && k == "error") {
 			continue;
 		}
 		let needed = 2 + width(k) + 1 + width(v);
@@ -770,7 +786,9 @@ fn bar_line(
 	if let Some(ref msg) = msg_text {
 		line.push_styled(p.border, " \u{00b7} ");
 		line.push_styled(
-			if is_waiting || is_skipped {
+			if shown_error_as_msg {
+				p.error_text
+			} else if is_waiting || is_skipped {
 				p.subtle
 			} else {
 				p.muted
