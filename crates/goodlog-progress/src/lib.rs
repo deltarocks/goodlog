@@ -48,6 +48,8 @@ struct Bar {
 	shown: bool,
 	entered: bool,
 	failed: bool,
+	cancelled: bool,
+	dep_failed: bool,
 	label: Label,
 	message: String,
 	length: Option<u64>,
@@ -65,16 +67,30 @@ enum State {
 	Failed,
 	Running,
 	Waiting,
+	Skipped,
 	Done,
 }
 
 impl Bar {
 	fn state(&self) -> State {
-		match self.ended {
-			_ if self.failed => State::Failed,
-			Some(_) => State::Done,
-			None if !self.entered => State::Waiting,
-			None => State::Running,
+		if self.failed {
+			State::Failed
+		} else if self.cancelled {
+			State::Skipped
+		} else if self.ended.is_some() {
+			if self.entered {
+				State::Done
+			} else {
+				State::Skipped
+			}
+		} else if !self.entered {
+			if self.dep_failed {
+				State::Skipped
+			} else {
+				State::Waiting
+			}
+		} else {
+			State::Running
 		}
 	}
 
@@ -157,6 +173,7 @@ struct Kind {
 	name: String,
 	done: usize,
 	failed: usize,
+	skipped: usize,
 	moved: u64,
 	speed: Speed,
 	is_bytes: bool,
@@ -183,6 +200,7 @@ impl Bars {
 				name: name.to_owned(),
 				done: 0,
 				failed: 0,
+				skipped: 0,
 				moved: 0,
 				speed: Speed::new(),
 				is_bytes: false,
@@ -261,12 +279,45 @@ impl Bars {
 		}
 	}
 
+	fn mark_dependents_skipped(&mut self, root_key: u64) {
+		let mut queue = vec![root_key];
+		while let Some(failed_key) = queue.pop() {
+			let mut next = Vec::new();
+			for bar in &mut self.list {
+				if bar.waits_for.contains(&failed_key) && !bar.dep_failed {
+					bar.dep_failed = true;
+					next.push(bar.key);
+				}
+			}
+			queue.extend(next);
+		}
+	}
+
 	fn end(&mut self, id: &Id) {
-		let Some(bar) = self.find(id) else { return };
-		bar.id = None;
-		bar.ended = Some(Instant::now());
-		let (key, shown, failed) = (bar.key, bar.shown, bar.failed);
-		let name = bar.label.name().to_owned();
+		let Some(pos) = self.list.iter().position(|b| b.id.as_ref() == Some(id)) else {
+			return;
+		};
+		self.list[pos].id = None;
+		self.list[pos].ended = Some(Instant::now());
+		let key = self.list[pos].key;
+		let entered = self.list[pos].entered;
+		let failed = self.list[pos].failed;
+		let cancelled = self.list[pos].cancelled;
+		let skipped = !failed && (cancelled || !entered);
+		let track_skipped = self.list[pos].shown
+			|| self.list[pos].parent.is_some()
+			|| self.list[pos].dep_failed
+			|| cancelled
+			|| !self.list[pos].waits_for.is_empty();
+		if skipped && track_skipped {
+			self.list[pos].shown = true;
+		}
+		let shown = self.list[pos].shown;
+		let name = self.list[pos].label.name().to_owned();
+
+		if failed || skipped {
+			self.mark_dependents_skipped(key);
+		}
 		for bar in &mut self.list {
 			bar.needed_by.retain(|other| *other != key);
 			bar.waits_for.retain(|other| *other != key);
@@ -278,6 +329,8 @@ impl Bars {
 		let kind = self.kind(&name);
 		if failed {
 			kind.failed += 1;
+		} else if skipped {
+			kind.skipped += 1;
 		} else {
 			kind.done += 1;
 		}
@@ -452,6 +505,8 @@ where
 			shown: false,
 			entered: false,
 			failed: label.failed(),
+			cancelled: label.cancelled(),
+			dep_failed: false,
 			label,
 			message: String::new(),
 			length: None,
@@ -475,6 +530,7 @@ where
 		self.shared.change(id, |bar| {
 			bar.label.record(fields.0);
 			bar.failed |= bar.label.failed();
+			bar.cancelled |= bar.label.cancelled();
 		});
 	}
 
@@ -776,5 +832,116 @@ mod tests {
 				shown(&shared, cols, rows);
 			}
 		}
+	}
+
+	#[test]
+	fn failed_dependency_leaves_dependents_skipped_not_done() {
+		let (shared, _guard) = start();
+		let deploy = info_span!("deploying", host = "db-1");
+		let _deploy_g = deploy.enter();
+
+		let upload = info_span!(parent: &deploy, "uploading", host = "db-1");
+		let secrets = info_span!(parent: &deploy, "delivering secrets", host = "db-1");
+		let activate = info_span!(parent: &deploy, "activating", host = "db-1");
+		secrets.follows_from(&upload);
+		activate.follows_from(&secrets);
+		activate.pb_start();
+		secrets.pb_start();
+		upload.in_scope(|| error!("connection refused"));
+		drop(upload);
+
+		// Even before the dependent spans are dropped, both show as skipped (not waiting/done).
+		let while_open = shown(&shared, 100, 10);
+		assert!(
+			while_open[0].contains("\u{2717} 1 failed")
+				&& while_open[0].contains("\u{2298} 2 skipped")
+				&& !while_open[0].contains("done"),
+			"status header wrong while dependents open:\n{while_open:#?}"
+		);
+		assert!(
+			while_open.iter().any(|l| l.contains("\u{2298} activating")
+				&& l.contains("skipped")
+				&& !l.contains('\u{2713}')),
+			"activating should show skipped:\n{while_open:#?}"
+		);
+		assert!(
+			while_open
+				.iter()
+				.any(|l| l.contains("\u{2298} delivering secrets") && l.contains("skipped")),
+			"delivering secrets should show skipped:\n{while_open:#?}"
+		);
+
+		// Dropping them without ever entering keeps them skipped, never ticked ✓ or counted done!
+		drop(secrets);
+		drop(activate);
+		let after_drop = shown(&shared, 100, 10);
+		assert!(
+			after_drop[0].contains("\u{2717} 1 failed")
+				&& after_drop[0].contains("\u{2298} 2 skipped")
+				&& !after_drop[0].contains("done"),
+			"status header wrong after dropping skipped dependents:\n{after_drop:#?}"
+		);
+		assert!(
+			after_drop
+				.iter()
+				.any(|l| l.contains("\u{2298} activating") && !l.contains('\u{2713}')),
+			"activating must not turn into checkmark after close:\n{after_drop:#?}"
+		);
+	}
+
+	#[test]
+	fn span_closed_without_starting_or_cancelled_is_skipped_not_done() {
+		let (shared, _guard) = start();
+		let deploy = info_span!("deploying", host = "web-1");
+		let _deploy_g = deploy.enter();
+
+		// 1. Span started with pb_start() but closed without ever being entered.
+		let started_only = info_span!(parent: &deploy, "activating", host = "web-1");
+		started_only.pb_start();
+		drop(started_only);
+
+		// 2. Child span closed without ever being entered OR pb_start()ed.
+		let untouched = info_span!(parent: &deploy, "reloading", service = "nginx");
+		drop(untouched);
+
+		// 3. Running span explicitly marked cancelled = true before closing.
+		let running = info_span!(
+			parent: &deploy,
+			"building",
+			drv = "openssl-3.6.0",
+			cancelled = tracing::field::Empty
+		);
+		running.in_scope(|| {
+			running.pb_set_length(200);
+			running.pb_set_position(60);
+			running.record("cancelled", true);
+		});
+		drop(running);
+
+		let lines = shown(&shared, 100, 10);
+		assert!(
+			lines[0].contains("\u{2298} 3 skipped") && !lines[0].contains("done"),
+			"none of the 3 spans should count as done:\n{lines:#?}"
+		);
+		assert!(
+			lines.iter().any(|l| l.contains("\u{2298} activating")
+				&& l.contains("skipped")
+				&& !l.contains('\u{2713}')),
+			"pb_start-only span should show skipped:\n{lines:#?}"
+		);
+		assert!(
+			lines.iter().any(|l| l.contains("\u{2298} reloading")
+				&& l.contains("skipped")
+				&& !l.contains('\u{2713}')),
+			"unstarted child span should show skipped:\n{lines:#?}"
+		);
+		assert!(
+			lines
+				.iter()
+				.any(|l| l.contains("\u{2298} building openssl-3.6.0")
+					&& l.contains("cancelled")
+					&& !l.contains('\u{2713}')),
+			"cancelled span should show cancelled without checkmark:\n{lines:#?}"
+		);
 	}
 }

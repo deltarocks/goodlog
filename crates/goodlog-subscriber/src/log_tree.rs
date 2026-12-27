@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::io::Write as _;
 use std::sync::{
 	Arc, Mutex, OnceLock,
-	atomic::{AtomicBool, AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,9 @@ struct SpanData {
 	entered: OnceLock<Instant>,
 	opened: AtomicBool,
 	failed: AtomicBool,
+	cancelled: AtomicBool,
 	inside: Mutex<Vec<Tally>>,
+	skipped: AtomicUsize,
 	transferred_bytes: AtomicU64,
 }
 
@@ -321,11 +323,13 @@ where
 		let label = Label::new(span.name(), fields.rest);
 		span.extensions_mut().insert(SpanData {
 			failed: AtomicBool::new(label.failed()),
+			cancelled: AtomicBool::new(label.cancelled()),
 			label: Mutex::new(label),
 			created: Instant::now(),
 			entered: OnceLock::new(),
 			opened: AtomicBool::new(false),
 			inside: Mutex::default(),
+			skipped: AtomicUsize::new(0),
 			transferred_bytes: AtomicU64::new(0),
 		});
 	}
@@ -338,6 +342,8 @@ where
 			let mut label = data.label.lock().unwrap_or_else(|e| e.into_inner());
 			label.record(fields.rest);
 			data.failed.fetch_or(label.failed(), Ordering::Relaxed);
+			data.cancelled
+				.fetch_or(label.cancelled(), Ordering::Relaxed);
 		}
 	}
 
@@ -466,19 +472,34 @@ where
 			return;
 		};
 		let failed = data.failed.load(Ordering::Relaxed);
+		let cancelled = data.cancelled.load(Ordering::Relaxed);
 		let label = data.label();
 		let inside = std::mem::take(&mut *data.inside.lock().unwrap_or_else(|e| e.into_inner()));
+		let child_skipped = data.skipped.load(Ordering::Relaxed);
 		let own_bytes = extensions
 			.get::<Arc<TransferredBytes>>()
 			.map_or(0, |b| b.load());
-		let total_bytes = own_bytes.saturating_add(data.transferred_bytes.load(Ordering::Relaxed));
+		let child_bytes = data.transferred_bytes.load(Ordering::Relaxed);
+		let total_bytes = own_bytes.saturating_add(child_bytes);
+		let ran =
+			data.entered.get().is_some() || own_bytes > 0 || child_bytes > 0 || !inside.is_empty();
+		let skipped = !failed && (cancelled || !ran);
 		if let Some(parent) = span.parent()
 			&& let Some(parent_data) = parent.extensions().get::<SpanData>()
 		{
 			let mut tallies = parent_data.inside.lock().unwrap_or_else(|e| e.into_inner());
-			add_tally(&mut tallies, label.name(), 1, failed.into());
+			if skipped {
+				parent_data.skipped.fetch_add(1, Ordering::Relaxed);
+			} else {
+				add_tally(&mut tallies, label.name(), 1, failed.into());
+			}
 			for tally in &inside {
 				add_tally(&mut tallies, &tally.name, tally.ended, tally.failed);
+			}
+			if child_skipped > 0 {
+				parent_data
+					.skipped
+					.fetch_add(child_skipped, Ordering::Relaxed);
 			}
 			if total_bytes > 0 {
 				parent_data
@@ -503,10 +524,27 @@ where
 		let time = fmt_dur(dur);
 		let mut text = if failed {
 			page.paint(page.palette.error, &format!("\u{2717} failed after {time}"))
+		} else if cancelled {
+			if ran {
+				page.paint(
+					page.palette.muted,
+					&format!("\u{2298} cancelled after {time}"),
+				)
+			} else {
+				page.paint(page.palette.muted, "\u{2298} cancelled")
+			}
+		} else if !ran {
+			page.paint(page.palette.muted, "\u{2298} skipped")
 		} else {
 			page.paint(page.palette.muted, &format!("done in {time}"))
 		};
-		text.push_str(&format_summary(&page, inside, total_bytes, dur));
+		text.push_str(&format_summary(
+			&page,
+			inside,
+			child_skipped,
+			total_bytes,
+			dur,
+		));
 
 		let leaf_style = if failed {
 			page.palette.error
@@ -530,7 +568,13 @@ fn plain_lines(text: &str) -> String {
 	text.split('\n').map(plain).collect::<Vec<_>>().join("\n")
 }
 
-fn format_summary(page: &Page, mut inside: Vec<Tally>, total_bytes: u64, dur: Duration) -> String {
+fn format_summary(
+	page: &Page,
+	mut inside: Vec<Tally>,
+	skipped: usize,
+	total_bytes: u64,
+	dur: Duration,
+) -> String {
 	inside.retain(|t| t.ended > 1 || t.failed > 0);
 	inside.sort_by_key(|t| std::cmp::Reverse(t.ended));
 	let mut out = String::new();
@@ -541,6 +585,10 @@ fn format_summary(page: &Page, mut inside: Vec<Tally>, total_bytes: u64, dur: Du
 		if tally.failed > 0 {
 			out.push_str(&page.paint(page.palette.error, &format!(" ({} failed)", tally.failed)));
 		}
+	}
+	if skipped > 0 {
+		out.push_str(&page.paint(page.palette.border, " \u{00b7} "));
+		out.push_str(&page.paint(page.palette.muted, &format!("{skipped} skipped")));
 	}
 	if total_bytes > 0 {
 		out.push_str(&page.paint(page.palette.border, " \u{00b7} "));
@@ -774,6 +822,40 @@ mod tests {
 				&& last.contains("transferring 2")
 				&& last.contains("\u{2193} 30.0 MiB"),
 			"expected anti-double-counted 30.0 MiB in closing summary, got:\n{text}"
+		);
+	}
+
+	#[test]
+	fn unstarted_and_cancelled_spans_report_skipped_not_done() {
+		let text = capture(ColorMode::None, Some(120), || {
+			let deploy = info_span!("deploying", host = "db-1");
+			deploy.in_scope(|| info!("start"));
+			// Closed without ever being entered -> skipped, not counted as done.
+			let unstarted = info_span!(parent: &deploy, "activating", host = "db-1");
+			drop(unstarted);
+			// Entered and logged, then cancelled -> closes with cancelled, counts as skipped.
+			let job = info_span!(
+				parent: &deploy,
+				"building",
+				drv = "foo",
+				cancelled = tracing::field::Empty
+			);
+			job.in_scope(|| {
+				info!("working");
+				job.record("cancelled", true);
+			});
+			drop(job);
+		});
+		assert!(
+			text.contains("\u{2298} cancelled after"),
+			"expected cancelled close line, got:\n{text}"
+		);
+		let last = text.lines().last().unwrap();
+		assert!(
+			last.contains("2 skipped")
+				&& !last.contains("activating")
+				&& !last.contains("building"),
+			"expected 2 skipped in parent summary without counting them as done, got:\n{text}"
 		);
 	}
 }

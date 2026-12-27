@@ -55,6 +55,7 @@ pub struct Label {
 	rest: Vec<(String, String)>,
 	unit: Unit,
 	failed: bool,
+	cancelled: bool,
 }
 
 impl Label {
@@ -83,6 +84,12 @@ impl Label {
 			let value = plain(&raw_value);
 			if key == "error" && !value.is_empty() {
 				self.failed = true;
+			}
+			if key == "cancelled" || key == "canceled" {
+				if value.eq_ignore_ascii_case("true") {
+					self.cancelled = true;
+				}
+				continue;
 			}
 			if key == "unit" {
 				self.unit = if value.eq_ignore_ascii_case("bytes") || value == "B" {
@@ -159,6 +166,10 @@ impl Label {
 
 	pub fn failed(&self) -> bool {
 		self.failed
+	}
+
+	pub fn cancelled(&self) -> bool {
+		self.cancelled
 	}
 
 	pub fn dep_link(&self) -> Option<&str> {
@@ -357,5 +368,11 @@ mod tests {
 		let e = label("evaluating", &[("host", "database")]);
 		assert_eq!(e.value(), "database");
 		assert_eq!(e.endpoint_badge(), None);
+
+		let mut c = label("activating", &[("host", "db-1"), ("cancelled", "false")]);
+		assert!(!c.cancelled());
+		assert_eq!(c.value(), "db-1");
+		c.record(vec![("cancelled".to_owned(), "true".to_owned())]);
+		assert!(c.cancelled());
 	}
 }

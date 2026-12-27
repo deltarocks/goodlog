@@ -62,6 +62,9 @@ generically, with no tool-specific hooks:
 |Failures
 |Emit an `ERROR` event inside the span or record a non-empty `error` field. The span turns red, keeps its live bar while open, and stays pinned in the tree after closing until the session finishes.
 
+|Skipped & cancelled
+|Spans that never start (because a `follows_from` dependency failed/skipped, or because they close without ever being entered) are marked skipped (`⊘ … · skipped`) and counted separately as `N skipped` rather than done (`✓`). Record `cancelled = true` (or `canceled = true`, pre-declared with `tracing::field::Empty` if recorded later) to mark a span explicitly cancelled (`⊘ … · cancelled`), also counted under skipped rather than done or failed.
+
 |Fallback links
 |When a producer cannot hold a `Span` handle to the dependent, `needed_by` (or `dep_of`) links the span visually under a live span with that identity, and `chain = "a > b"` shows a compact inline breadcrumb. Prefer `follows_from` whenever both spans exist in the same process.
 |===

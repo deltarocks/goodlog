@@ -280,6 +280,7 @@ fn header_line(
 	let mut total_running = 0usize;
 	let mut total_transfers = 0usize;
 	let mut total_waiting = 0usize;
+	let mut open_skipped = 0usize;
 
 	let mut direct_parents: HashSet<usize> = HashSet::new();
 	for &(child_at, parent) in all {
@@ -300,6 +301,10 @@ fn header_line(
 		match bar.state() {
 			State::Waiting => {
 				total_waiting += 1;
+				continue;
+			}
+			State::Skipped => {
+				open_skipped += 1;
 				continue;
 			}
 			State::Running | State::Failed => {
@@ -339,6 +344,7 @@ fn header_line(
 
 	let total_done: usize = bars.kinds.iter().map(|k| k.done).sum();
 	let total_failed: usize = bars.kinds.iter().map(|k| k.failed).sum();
+	let total_skipped: usize = bars.kinds.iter().map(|k| k.skipped).sum::<usize>() + open_skipped;
 
 	let elapsed = bars.since.map_or(Duration::ZERO, |s| s.elapsed());
 	let elapsed_str = short(elapsed);
@@ -398,6 +404,9 @@ fn header_line(
 		if total_failed > 0 {
 			try_seg(p.error, &format!("\u{2717} {total_failed} failed"));
 		}
+		if total_skipped > 0 {
+			try_seg(p.muted, &format!("\u{2298} {total_skipped} skipped"));
+		}
 		if total_done > 0 {
 			try_seg(p.success, &format!("\u{2713} {total_done} done"));
 		}
@@ -417,6 +426,9 @@ fn header_line(
 		}
 		if total_failed > 0 {
 			try_seg(p.error, &format!("\u{2717} {total_failed}"));
+		}
+		if total_skipped > 0 {
+			try_seg(p.muted, &format!("\u{2298} {total_skipped}"));
 		}
 		if total_waiting > 0 {
 			try_seg(p.muted, &format!("\u{25c7} {total_waiting}"));
@@ -491,6 +503,7 @@ fn bar_line(
 	let state = bar.state();
 	let is_waiting = state == State::Waiting;
 	let is_done = state == State::Done;
+	let is_skipped = state == State::Skipped;
 	let is_failed = state == State::Failed;
 	let is_bytes = bar.is_bytes();
 	let is_transfer = bar.is_transfer();
@@ -505,6 +518,7 @@ fn bar_line(
 	let (icon, icon_style) = match state {
 		State::Failed => ('\u{2717}', p.error),
 		State::Done => ('\u{2713}', p.success),
+		State::Skipped => ('\u{2298}', p.subtle),
 		State::Waiting => ('\u{25c7}', p.muted),
 		State::Running => {
 			if is_transfer {
@@ -525,8 +539,9 @@ fn bar_line(
 	};
 
 	// 3. Elapsed time: reserve 5 columns on wide terminals (`>= 66` cols) so rows don't shift
-	//    when a build crosses 1 minute (`1m04s`), and keep waiting host badges aligned.
-	let elapsed_str = if is_waiting {
+	//    when a build crosses 1 minute (`1m04s`), and keep waiting/unstarted host badges aligned.
+	let no_clock = is_waiting || (is_skipped && !bar.entered);
+	let elapsed_str = if no_clock {
 		if cols >= 66 {
 			"     ".to_owned()
 		} else {
@@ -539,7 +554,7 @@ fn bar_line(
 	};
 	let age_style = if is_failed {
 		p.error
-	} else if is_done {
+	} else if is_done || is_skipped {
 		p.subtle
 	} else {
 		match bar.elapsed().as_secs() {
@@ -550,9 +565,9 @@ fn bar_line(
 
 	// 4. Right-side progress / size metrics (Oleg's rules: bars without percents, sizes without
 	//    bars, remaining first). Open spans that logged an error keep their live bar in red until
-	//    they close.
+	//    they close; skipped/cancelled spans show no bar.
 	let mut extent = Line::default();
-	if bar.ended.is_none() {
+	if bar.ended.is_none() && !is_skipped {
 		if is_bytes {
 			extent = format_size_extent(bar, cols, p);
 		} else if let Some(len) = bar.length
@@ -643,10 +658,10 @@ fn bar_line(
 
 	let left_budget = cols.saturating_sub(prefix_w + right_w + 2);
 
-	// Calm label: muted verb + bold subject (or error/muted styling for failed/waiting).
+	// Calm label: muted verb + bold subject (or error/muted styling for failed/waiting/skipped).
 	let name_style = if is_failed {
 		p.error
-	} else if is_waiting || is_done {
+	} else if is_waiting || is_done || is_skipped {
 		p.subtle
 	} else if is_transfer {
 		p.info
@@ -657,7 +672,7 @@ fn bar_line(
 	};
 	let val_style = if is_failed {
 		p.error_text
-	} else if is_waiting || is_done {
+	} else if is_waiting || is_done || is_skipped {
 		p.muted
 	} else {
 		p.bold
@@ -671,7 +686,7 @@ fn bar_line(
 	let label_line = bar.label.render_line(p, name_style, val_style, label_cap);
 	let mut rem = left_budget.saturating_sub(label_line.width());
 
-	// Message: `waiting for N` when waiting on deps, otherwise trimmed message.
+	// Message: `waiting for N` when waiting, `cancelled` / `skipped` when skipped, otherwise news.
 	let raw_msg = match state {
 		State::Waiting => {
 			if bar.waits_for.is_empty() {
@@ -683,6 +698,13 @@ fn bar_line(
 				}
 			} else {
 				format!("waiting for {}", bar.waits_for.len())
+			}
+		}
+		State::Skipped => {
+			if bar.cancelled {
+				"cancelled".to_owned()
+			} else {
+				"skipped".to_owned()
 			}
 		}
 		State::Done => String::new(),
@@ -747,7 +769,14 @@ fn bar_line(
 
 	if let Some(ref msg) = msg_text {
 		line.push_styled(p.border, " \u{00b7} ");
-		line.push_styled(if is_waiting { p.subtle } else { p.muted }, msg);
+		line.push_styled(
+			if is_waiting || is_skipped {
+				p.subtle
+			} else {
+				p.muted
+			},
+			msg,
+		);
 	}
 
 	if let Some(ref also) = also_text {
