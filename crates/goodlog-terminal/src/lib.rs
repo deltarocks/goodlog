@@ -9,16 +9,22 @@ use std::fs::File;
 use std::io::{self, IsTerminal as _, Write};
 use std::os::fd::AsFd as _;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 mod keyboard;
 mod keys;
+pub mod label;
 mod restore;
+pub mod style;
 pub mod text;
 
 pub use keyboard::{Keyboard, Pressed};
 pub use keys::Key;
 
 const LEFT_FOR_LOGS: usize = 3;
+/// Redraws every live line in place at least this often so lines damaged by stray external output
+/// repair themselves automatically.
+const FULL_REDRAW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -49,7 +55,11 @@ impl Line {
 	}
 
 	/// `style` is the inside of an SGR sequence, such as `1;31`.
+	/// An empty style appends plain text without emitting escape codes.
 	pub fn push_styled(&mut self, style: &str, text: &str) -> &mut Self {
+		if style.is_empty() || text.is_empty() {
+			return self.push(text);
+		}
 		let _ = write!(self.styled, "\x1b[{style}m");
 		self.push(text);
 		self.styled.push_str("\x1b[0m");
@@ -62,6 +72,12 @@ impl Line {
 
 	pub fn styled(&self) -> &str {
 		&self.styled
+	}
+
+	pub fn append(&mut self, other: &Self) -> &mut Self {
+		self.styled.push_str(&other.styled);
+		self.width += other.width;
+		self
 	}
 }
 
@@ -78,6 +94,8 @@ struct Painter {
 	progress: Option<Arc<dyn Live>>,
 	prompt: Option<Arc<dyn Live>>,
 	drawn: Vec<Line>,
+	drawn_cols: usize,
+	last_full: Option<Instant>,
 	unfinished: Vec<u8>,
 	mid_line: bool,
 }
@@ -102,9 +120,57 @@ fn painter() -> MutexGuard<'static, Painter> {
 	PAINTER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether styles may use colors.
+/// Color capability of the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColorMode {
+	None,
+	Ansi16,
+	Ansi256,
+	TrueColor,
+}
+
+impl ColorMode {
+	fn detect(no_color: &str, term: &str, colorterm: &str) -> Self {
+		if !no_color.is_empty() || term.is_empty() || term == "dumb" {
+			return Self::None;
+		}
+		if colorterm.eq_ignore_ascii_case("truecolor") || colorterm.eq_ignore_ascii_case("24bit") {
+			return Self::TrueColor;
+		}
+		match term {
+			"linux" | "xterm" | "screen" | "ansi" | "vt100" | "vt220" => Self::Ansi16,
+			_ => Self::Ansi256,
+		}
+	}
+}
+
+/// Whether styles may use colors on stderr.
 pub fn colors() -> bool {
-	io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+	color_mode() != ColorMode::None
+}
+
+/// Color capability for stderr, honoring `NO_COLOR`, `TERM`, and `COLORTERM`.
+pub fn color_mode() -> ColorMode {
+	if !io::stderr().is_terminal() {
+		return ColorMode::None;
+	}
+	terminal_color_mode()
+}
+
+/// Color capability of the process's terminal (`/dev/tty`), even when stderr is redirected.
+pub fn terminal_color_mode() -> ColorMode {
+	let var = |name| std::env::var(name).unwrap_or_default();
+	ColorMode::detect(&var("NO_COLOR"), &var("TERM"), &var("COLORTERM"))
+}
+
+/// Current terminal width in columns when stderr is an interactive terminal, or `None` when piped
+/// or dumb.
+pub fn terminal_cols() -> Option<usize> {
+	let stderr = io::stderr();
+	if !stderr.is_terminal() || dumb() {
+		return None;
+	}
+	Some(keyboard::size_fd(stderr.as_fd()).cols)
 }
 
 /// Shows live lines until it is dropped.
@@ -215,11 +281,44 @@ impl Painter {
 		}
 		let size = keyboard::size(terminal);
 		let mut lines = self.compose(size);
-		if above.is_empty() && lines == self.drawn {
+		let now = Instant::now();
+		let full_due = !lines.is_empty()
+			&& self
+				.last_full
+				.is_some_and(|at| now.saturating_duration_since(at) >= FULL_REDRAW);
+		if above.is_empty() && !full_due && lines == self.drawn {
 			return;
 		}
 
 		let mut out = b"\x1b[?2026h".to_vec();
+		if let Some(above_rows) = rows(above, size.cols)
+			&& size.cols == self.drawn_cols
+			&& !self.drawn.is_empty()
+			&& !lines.is_empty()
+		{
+			out.extend(overwrite(
+				&self.drawn,
+				above,
+				above_rows,
+				&lines,
+				size.cols,
+				full_due,
+			));
+			out.extend_from_slice(b"\x1b[?2026l");
+			self.drawn = lines;
+			self.mid_line = false;
+			if full_due {
+				self.last_full = Some(now);
+			}
+			let mut terminal = terminal;
+			let _ = terminal.write_all(&out);
+			if self.keyboard.is_some() {
+				restore::erase_with(erase(&self.drawn, size.cols));
+			}
+			return;
+		}
+		self.drawn_cols = size.cols;
+		self.last_full = (!lines.is_empty()).then_some(now);
 		out.extend(erase(&self.drawn, size.cols));
 		out.extend_from_slice(above);
 		if let Some(last) = above.last() {
@@ -250,6 +349,68 @@ impl Painter {
 	}
 }
 
+/// How many rows whole lines of text take, unless something other than text and SGR styles is in
+/// them.
+fn rows(text: &[u8], cols: usize) -> Option<usize> {
+	let text = std::str::from_utf8(text).ok()?;
+	if text.is_empty() {
+		return Some(0);
+	}
+	text.strip_suffix('\n')?
+		.split('\n')
+		.map(|line| {
+			let simple = text::styled(line) == line && !line.contains('\t');
+			simple.then(|| text::width(&text::plain(line)).div_ceil(cols.max(1)).max(1))
+		})
+		.sum()
+}
+
+/// Overwrites only the lines that changed (or all lines when `force_all` is true) without clearing
+/// the whole block first, eliminating flicker in terminals without synchronized output.
+fn overwrite(
+	drawn: &[Line],
+	above: &[u8],
+	above_rows: usize,
+	lines: &[Line],
+	cols: usize,
+	force_all: bool,
+) -> Vec<u8> {
+	let mut out = String::from("\r");
+	if drawn.len() > 1 {
+		let _ = write!(out, "\x1b[{}A", drawn.len() - 1);
+	}
+	for line in String::from_utf8_lossy(above).lines() {
+		out.push_str(line);
+		let width = text::width(&text::plain(line));
+		if width == 0 || !width.is_multiple_of(cols.max(1)) {
+			out.push_str("\x1b[K");
+		}
+		out.push_str("\r\n");
+	}
+	let mut end = 0;
+	for (index, line) in lines.iter().enumerate() {
+		if index > 0 {
+			out.push_str("\r\n");
+		}
+		end = line.width;
+		if !force_all && above_rows == 0 && drawn.get(index) == Some(line) {
+			continue;
+		}
+		out.push_str(&line.styled);
+		if line.width < cols {
+			out.push_str("\x1b[K");
+		}
+	}
+	if above_rows + lines.len() < drawn.len() {
+		out.push_str("\r\n\x1b[J\x1b[1A");
+	}
+	out.push('\r');
+	if end > 0 {
+		let _ = write!(out, "\x1b[{end}C");
+	}
+	out.into_bytes()
+}
+
 /// A terminal that got narrower has wrapped the lines that were drawn.
 pub(crate) fn erase(drawn: &[Line], cols: usize) -> Vec<u8> {
 	let rows: usize = drawn
@@ -268,7 +429,7 @@ mod tests {
 	use std::io::Read as _;
 	use std::sync::Arc;
 
-	use super::{Line, Live, Painter, Size, erase};
+	use super::{ColorMode, Line, Live, Painter, Size, erase, overwrite, rows};
 
 	struct Rows(usize);
 
@@ -282,6 +443,24 @@ mod tests {
 				})
 				.collect()
 		}
+	}
+
+	#[test]
+	fn detects_four_color_tiers() {
+		assert_eq!(
+			ColorMode::detect("1", "xterm-256color", "truecolor"),
+			ColorMode::None
+		);
+		assert_eq!(ColorMode::detect("", "dumb", "truecolor"), ColorMode::None);
+		assert_eq!(
+			ColorMode::detect("", "xterm-256color", "truecolor"),
+			ColorMode::TrueColor
+		);
+		assert_eq!(
+			ColorMode::detect("", "xterm-256color", ""),
+			ColorMode::Ansi256
+		);
+		assert_eq!(ColorMode::detect("", "linux", ""), ColorMode::Ansi16);
 	}
 
 	#[test]
@@ -317,7 +496,37 @@ mod tests {
 		let out = out.replace("\x1b[?2026h", "").replace("\x1b[?2026l", "");
 		let bars = "\x1b[1mr0\x1b[0m\r\n\x1b[1mr1\x1b[0m";
 		let clear = "\r\x1b[1A\x1b[J";
-		assert_eq!(out, format!("one\n{bars}{clear}two\n{bars}{clear}thr"));
+		let two = "\r\x1b[1Atwo\x1b[K\r\n\x1b[1mr0\x1b[0m\x1b[K\r\n\x1b[1mr1\x1b[0m\x1b[K\r\x1b[2C";
+		assert_eq!(out, format!("one\n{bars}{two}{clear}thr"));
+	}
+
+	#[test]
+	fn only_changed_lines_are_written_unless_forced() {
+		let lines = |texts: &[&str]| -> Vec<Line> {
+			let line = |text: &&str| {
+				let mut line = Line::default();
+				line.push(text);
+				line
+			};
+			texts.iter().map(line).collect()
+		};
+		let written = |from: &[&str], to: &[&str], force: bool| {
+			String::from_utf8(overwrite(&lines(from), b"", 0, &lines(to), 3, force)).expect("text")
+		};
+		assert_eq!(
+			written(&["a", "b", "c"], &["a", "xyz", "c"], false),
+			"\r\x1b[2A\r\nxyz\r\n\r\x1b[1C"
+		);
+		assert_eq!(
+			written(&["a", "b"], &["a", "b"], true),
+			"\r\x1b[1Aa\x1b[K\r\nb\x1b[K\r\x1b[1C"
+		);
+		assert_eq!(
+			written(&["a", "b"], &["b"], false),
+			"\r\x1b[1Ab\x1b[K\r\n\x1b[J\x1b[1A\r\x1b[1C"
+		);
+		assert_eq!(rows(b"four\n\n\x1b[1mabc\x1b[0m\n", 3), Some(4));
+		assert_eq!(rows(b"a\rb\n", 3), None);
 	}
 
 	#[test]

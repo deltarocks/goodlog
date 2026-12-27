@@ -9,6 +9,8 @@ pub enum Key {
 	Escape,
 	Up,
 	Down,
+	PageUp,
+	PageDown,
 	Next,
 	Previous,
 	Backspace,
@@ -100,6 +102,12 @@ impl Keys {
 			self.pasting = true;
 			return Step::Skip(end + 1);
 		}
+		if &self.pending[after..=end] == b"5~" {
+			return Step::Key(end + 1, Key::PageUp);
+		}
+		if &self.pending[after..=end] == b"6~" {
+			return Step::Key(end + 1, Key::PageDown);
+		}
 		arrow(end + 1, self.pending[end])
 	}
 
@@ -169,6 +177,7 @@ mod tests {
 		assert_eq!(keys.feed(b"\x1b["), []);
 		assert_eq!(keys.feed(b"A"), [Key::Up]);
 		assert_eq!(keys.feed(b"\x1bOB"), [Key::Down]);
+		assert_eq!(keys.feed(b"\x1b[5~\x1b[6~"), [Key::PageUp, Key::PageDown]);
 		assert_eq!(keys.feed(b"\x1b[1;5C\x1b[Z"), [Key::Previous]);
 	}
 

@@ -29,3 +29,12 @@ tracing-opentelemetry.workspace = true
 [features]
 progress = ["dep:goodlog-progress"]
 tokio-console = ["dep:console-subscriber"]
+
+[dev-dependencies]
+goodlog-progress.workspace = true
+goodlog-prompt.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "demo"
+required-features = ["progress"]

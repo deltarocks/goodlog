@@ -3,16 +3,20 @@
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use goodlog_terminal::{Key, Keyboard, Line, Live, Place, Pressed, Size, attach, repaint};
+use goodlog_terminal::{
+	ColorMode, Key, Keyboard, Line, Live, Place, Pressed, Size, attach, repaint,
+	terminal_color_mode,
+};
 use tokio::sync::{Mutex as Queue, oneshot};
 
 mod view;
 
-const MAX_DETAILS: usize = 8;
-const MAX_CHARS: usize = 2000;
+/// Guardrail against pathological multi-megabyte inputs; exceeded prompts are refused rather than
+/// ever silently truncated.
+const MAX_PROMPT_CHARS: usize = 1_000_000;
 
 /// All of it is plain text, and is shown as such.
 #[derive(Debug, Clone, Default)]
@@ -54,13 +58,41 @@ pub enum Error {
 }
 
 static QUEUE: LazyLock<Arc<Queue<()>>> = LazyLock::new(Arc::default);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+struct Waiting;
+
+impl Waiting {
+	fn new() -> Self {
+		let prev = WAITING.fetch_add(1, Ordering::Relaxed);
+		if prev > 0 || QUEUE.try_lock().is_err() {
+			repaint();
+		}
+		Self
+	}
+}
+
+impl Drop for Waiting {
+	fn drop(&mut self) {
+		WAITING.fetch_sub(1, Ordering::Relaxed);
+		repaint();
+	}
+}
 
 /// Prompts are shown one at a time, the others wait. Dropping the future closes the prompt.
 ///
 /// Fails at once without a terminal, or in the background of one. Ctrl+C cancels the prompt and
 /// interrupts the process, as it does without a prompt.
 pub async fn ask(prompt: &Prompt, question: Question) -> Result<Answer, Error> {
+	if prompt_chars(prompt, &question) > MAX_PROMPT_CHARS {
+		return Err(Error::Terminal(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"prompt text is too long to display safely",
+		)));
+	}
+	let waiting = Waiting::new();
 	let turn = QUEUE.clone().lock_owned().await;
+	drop(waiting);
 	let form = Form::new(prompt, question);
 	let (_cancel, cancelled) = UnixStream::pair()?;
 	let (answer, answered) = oneshot::channel();
@@ -74,10 +106,28 @@ pub async fn ask(prompt: &Prompt, question: Question) -> Result<Answer, Error> {
 	answered.await.map_err(|_| Error::Cancelled)?
 }
 
+fn prompt_chars(prompt: &Prompt, question: &Question) -> usize {
+	let mut total = prompt.title.chars().count() + prompt.message.chars().count();
+	for part in &prompt.source {
+		total = total.saturating_add(part.chars().count());
+	}
+	for (k, v) in &prompt.details {
+		total = total
+			.saturating_add(k.chars().count())
+			.saturating_add(v.chars().count());
+	}
+	if let Question::Choice(variants) = question {
+		for v in variants {
+			total = total.saturating_add(v.chars().count());
+		}
+	}
+	total
+}
+
 struct Shown {
 	form: Mutex<Form>,
 	fits: AtomicBool,
-	colors: bool,
+	mode: ColorMode,
 }
 
 impl Shown {
@@ -88,10 +138,11 @@ impl Shown {
 
 impl Live for Shown {
 	fn lines(&self, size: Size) -> Vec<Line> {
-		let form = self.form();
-		let lines = view::render(&form, size, self.colors);
-		self.fits.store(lines.is_some(), Ordering::Relaxed);
-		lines.unwrap_or_else(|| view::too_small(&form, size))
+		let mut form = self.form();
+		form.waiting = WAITING.load(Ordering::Relaxed);
+		let rendered = view::render(&mut form, size, self.mode);
+		self.fits.store(rendered.is_some(), Ordering::Relaxed);
+		rendered.unwrap_or_else(|| view::too_small(&form, size, self.mode))
 	}
 }
 
@@ -100,7 +151,7 @@ fn show(form: Form, cancelled: &OwnedFd) -> Result<Answer, Error> {
 	let shown = Arc::new(Shown {
 		form: Mutex::new(form),
 		fits: AtomicBool::new(false),
-		colors: goodlog_terminal::colors(),
+		mode: terminal_color_mode(),
 	});
 	let attached = attach(Place::Prompt, shown.clone());
 	loop {
@@ -142,6 +193,11 @@ struct Form {
 	question: Question,
 	selected: usize,
 	entered: String,
+	detail_scroll: usize,
+	detail_max_scroll: usize,
+	detail_page: usize,
+	detail_seen_bottom: bool,
+	waiting: usize,
 }
 
 impl Form {
@@ -152,18 +208,11 @@ impl Form {
 			.map(|part| clean(part, false))
 			.filter(|part| !part.is_empty())
 			.collect();
-		let mut details: Vec<(String, String)> = prompt
+		let details: Vec<(String, String)> = prompt
 			.details
 			.iter()
-			.take(MAX_DETAILS)
 			.map(|(label, value)| (clean(label, false), clean(value, false)))
 			.collect();
-		if prompt.details.len() > MAX_DETAILS {
-			details.push((
-				String::new(),
-				format!("+{} more not shown", prompt.details.len() - MAX_DETAILS),
-			));
-		}
 		let title = clean(&prompt.title, false);
 		Self {
 			source: source.join("  \u{203a}  "),
@@ -178,21 +227,84 @@ impl Form {
 			},
 			selected: 0,
 			entered: String::new(),
+			detail_scroll: 0,
+			detail_max_scroll: 0,
+			detail_page: 1,
+			detail_seen_bottom: false,
+			waiting: 0,
 		}
+	}
+
+	fn details_unread(&self) -> bool {
+		self.detail_max_scroll > 0 && !self.detail_seen_bottom
+	}
+
+	fn sync_detail_viewport(&mut self, max_scroll: usize, page: usize) {
+		if max_scroll > self.detail_max_scroll {
+			self.detail_seen_bottom = false;
+		}
+		self.detail_max_scroll = max_scroll;
+		self.detail_page = page.max(1);
+		if self.detail_scroll > max_scroll {
+			self.detail_scroll = max_scroll;
+		}
+		if max_scroll == 0 || self.detail_scroll >= max_scroll {
+			self.detail_seen_bottom = true;
+		}
+	}
+
+	fn scroll_details(&mut self, delta: isize) {
+		if self.detail_max_scroll == 0 {
+			return;
+		}
+		let next = (self.detail_scroll as isize + delta).clamp(0, self.detail_max_scroll as isize)
+			as usize;
+		self.detail_scroll = next;
 	}
 
 	fn press(&mut self, key: Key) -> Flow {
 		let is_text = matches!(self.question, Question::Text { .. });
+		let is_choice = matches!(self.question, Question::Choice(_));
 		match key {
-			Key::Enter => return self.accept(),
+			Key::Enter => {
+				// Never scroll or confirm on Enter while unread details have not yet been drawn.
+				// Only PageDown scrolls, and `sync_detail_viewport` unlocks confirmation once the
+				// end of the details has actually been rendered on screen.
+				if self.details_unread() {
+					return Flow::Open;
+				}
+				return self.accept();
+			}
 			Key::Escape => {
 				return match self.question {
 					Question::Message { .. } => self.accept(),
 					_ => Flow::Cancelled,
 				};
 			}
-			Key::Up | Key::Previous => self.select(-1),
-			Key::Down | Key::Next => self.select(1),
+			Key::PageUp => {
+				let step = self.detail_page.saturating_sub(1).max(1) as isize;
+				self.scroll_details(-step);
+			}
+			Key::PageDown => {
+				let step = self.detail_page.saturating_sub(1).max(1) as isize;
+				self.scroll_details(step);
+			}
+			Key::Up => {
+				if is_choice {
+					self.select(-1);
+				} else {
+					self.scroll_details(-1);
+				}
+			}
+			Key::Down => {
+				if is_choice {
+					self.select(1);
+				} else {
+					self.scroll_details(1);
+				}
+			}
+			Key::Previous => self.select(-1),
+			Key::Next => self.select(1),
 			Key::Text(text) if is_text => {
 				self.entered
 					.push_str(text.lines().next().unwrap_or_default());
@@ -230,9 +342,8 @@ fn changes_direction(c: char) -> bool {
 }
 
 fn clean(text: &str, keep_lines: bool) -> String {
-	let mut out: String = text
+	let out: String = text
 		.chars()
-		.take(MAX_CHARS)
 		.map(|c| match c {
 			'\n' | '\u{2028}' | '\u{2029}' if keep_lines => '\n',
 			'\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
@@ -240,9 +351,6 @@ fn clean(text: &str, keep_lines: bool) -> String {
 			c => c,
 		})
 		.collect();
-	if text.chars().nth(MAX_CHARS).is_some() {
-		out.push_str("...");
-	}
 	out.trim().to_owned()
 }
 

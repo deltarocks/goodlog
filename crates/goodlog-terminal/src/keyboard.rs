@@ -20,6 +20,10 @@ const ESCAPE_MS: u8 = 50;
 const RESIZE_MS: u8 = 200;
 
 pub(crate) fn size(terminal: &File) -> Size {
+	size_fd(terminal.as_fd())
+}
+
+pub(crate) fn size_fd(terminal: BorrowedFd<'_>) -> Size {
 	let mut size = MaybeUninit::<libc::winsize>::zeroed();
 	// SAFETY: the ioctl fills a winsize, which may also be all zeros.
 	let size = unsafe {

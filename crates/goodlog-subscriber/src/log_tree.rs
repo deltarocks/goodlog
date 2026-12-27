@@ -1,159 +1,312 @@
-//! Streaming, indented tree formatter.
+//! Streaming log tree with deduplicated span-named left column, semantic levels, calm rails,
+//! ANSI-preserving wrap, and closing tallies.
 
-use std::{
-	fmt::Write as _,
-	io::{IsTerminal as _, Write as _},
-	sync::{
-		Mutex, MutexGuard,
-		atomic::{AtomicBool, Ordering},
-	},
-	time::{Duration, Instant},
+use std::fmt::Debug;
+use std::io::Write as _;
+use std::sync::{
+	Arc, Mutex, OnceLock,
+	atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
-use tracing::{Event, Level, Subscriber, field::Field, field::Visit, span::Attributes, span::Id};
-use tracing_subscriber::{
-	fmt::MakeWriter,
-	layer::{Context, Layer},
-	registry::{LookupSpan, Scope},
-};
+use goodlog_terminal::label::{Label, TransferredBytes, format_fields};
+use goodlog_terminal::style::Palette;
+use goodlog_terminal::text::{plain, shorten_target, styled, wrap_styled};
+use goodlog_terminal::{ColorMode, Line, color_mode, terminal_cols};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
-const NAME_LIMIT: usize = 18;
+const MAX_LABEL: usize = 28;
+const MIN_LABEL: usize = 14;
+const NARROW: usize = 60;
+const MAX_KINDS: usize = 4;
+
+const START: &str = "\u{256d}";
+const INSIDE: &str = "\u{2502}";
+const END: &str = "\u{2570}";
 
 #[derive(Default)]
 struct Fields {
 	message: String,
-	rest: String,
+	rest: Vec<(String, String)>,
 }
 
-impl Visit for Fields {
-	fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+impl Fields {
+	fn push(&mut self, field: &Field, value: String) {
 		if field.name() == "message" {
-			let _ = write!(self.message, "{value:?}");
+			self.message = value;
 		} else {
-			let _ = write!(self.rest, " {}={:?}", field.name(), value);
+			self.rest.push((field.name().to_owned(), value));
 		}
 	}
 }
 
-impl Fields {
-	fn render(&self) -> String {
-		format!("{}{}", self.message, self.rest).trim().to_owned()
+impl Visit for Fields {
+	fn record_str(&mut self, field: &Field, value: &str) {
+		self.push(field, value.to_owned());
+	}
+
+	fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+		self.push(field, format!("{value:?}"));
 	}
 }
 
 struct SpanData {
-	fields: String,
-	started: Instant,
+	label: Mutex<Label>,
+	created: Instant,
+	entered: OnceLock<Instant>,
 	opened: AtomicBool,
+	failed: AtomicBool,
+	inside: Mutex<Vec<Tally>>,
+	transferred_bytes: AtomicU64,
 }
 
-fn level_code(level: &Level) -> &'static str {
-	match *level {
-		// Red
-		Level::ERROR => "31m",
-		// Yellow
-		Level::WARN => "33m",
-		// Blue
-		Level::INFO => "34m",
-		// Default fg
-		Level::DEBUG => "39m",
-		// Gray
-		Level::TRACE => "90m",
+/// How many descendant spans of one name ended inside this span.
+struct Tally {
+	name: String,
+	ended: usize,
+	failed: usize,
+}
+
+fn add_tally(tallies: &mut Vec<Tally>, name: &str, ended: usize, failed: usize) {
+	if let Some(tally) = tallies.iter_mut().find(|t| t.name == name) {
+		tally.ended += ended;
+		tally.failed += failed;
+	} else {
+		tallies.push(Tally {
+			name: name.to_owned(),
+			ended,
+			failed,
+		});
 	}
 }
 
-fn gutter(depth: usize, sym: char) -> String {
-	let mut s = "  ".repeat(depth);
-	s.push(sym);
-	s
+impl SpanData {
+	fn label(&self) -> Label {
+		self.label.lock().unwrap_or_else(|e| e.into_inner()).clone()
+	}
+}
+
+fn level_tag(level: Level) -> &'static str {
+	match level {
+		Level::ERROR => "ERR",
+		Level::WARN => "WRN",
+		Level::INFO => "INF",
+		Level::DEBUG => "DBG",
+		Level::TRACE => "TRC",
+	}
 }
 
 fn fmt_dur(d: Duration) -> String {
-	if d.as_secs_f64() >= 1.0 {
-		format!("{:.2}s", d.as_secs_f64())
+	let seconds = d.as_secs();
+	if seconds >= 3600 {
+		format!("{}h{:02}m", seconds / 3600, seconds / 60 % 60)
+	} else if seconds >= 60 {
+		format!("{}m{:02}s", seconds / 60, seconds % 60)
+	} else if seconds >= 1 {
+		format!("{:.1}s", d.as_secs_f64())
 	} else if d.as_millis() >= 1 {
 		format!("{}ms", d.as_millis())
 	} else {
-		format!("{}µs", d.as_micros())
+		format!("{}us", d.as_micros())
 	}
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+	Span(Id),
+	Target(&'static str),
 }
 
 pub struct TreeLayer<W> {
 	writer: W,
-	color: bool,
-	last: Mutex<Vec<Id>>,
+	mode: ColorMode,
+	palette: Palette,
+	cols_override: Option<Option<usize>>,
+	last: Mutex<Option<Source>>,
+}
+
+struct Page {
+	mode: ColorMode,
+	palette: Palette,
+	cols: Option<usize>,
+	out: String,
+}
+
+impl Page {
+	fn paint(&self, style: &str, text: &str) -> String {
+		if style.is_empty() || text.is_empty() {
+			text.to_owned()
+		} else {
+			format!("\x1b[{style}m{text}\x1b[0m")
+		}
+	}
+
+	/// Width of the left span-name column, or `None` on narrow terminals (< 60 cols).
+	fn column(&self) -> Option<usize> {
+		match self.cols {
+			None => Some(MAX_LABEL),
+			Some(..NARROW) => None,
+			Some(cols) => Some((cols / 4).clamp(MIN_LABEL, MAX_LABEL)),
+		}
+	}
+
+	fn start(
+		&self,
+		name: &Line,
+		level: Option<Level>,
+		depth: usize,
+		leaf: &str,
+		leaf_style: &str,
+	) -> Line {
+		let mut line = Line::default();
+		let p = self.palette;
+		if let Some(col) = self.column() {
+			line.push(&" ".repeat(col.saturating_sub(name.width())))
+				.append(name)
+				.push(" ")
+				.push_styled(p.border, INSIDE)
+				.push(" ");
+		}
+		match level {
+			Some(lvl) => {
+				let style = match lvl {
+					Level::ERROR => p.error,
+					Level::WARN => p.warn,
+					Level::INFO => p.info,
+					Level::DEBUG => p.subtle,
+					Level::TRACE => p.border,
+				};
+				line.push_styled(style, level_tag(lvl)).push(" ");
+			}
+			None => {
+				line.push("    ");
+			}
+		}
+		if depth > 0 {
+			for _ in 0..depth.saturating_sub(1) {
+				line.push_styled(p.border, INSIDE).push(" ");
+			}
+			line.push_styled(leaf_style, leaf).push(" ");
+		}
+		line
+	}
+
+	fn row(
+		&mut self,
+		name: Option<&Line>,
+		level: Option<Level>,
+		depth: usize,
+		leaf: &str,
+		leaf_style: &str,
+		text: &str,
+	) {
+		let most = self.cols.map_or(usize::MAX, |cols| (cols / 8).max(2));
+		let depth = depth.min(most);
+		let empty = Line::default();
+		let start = self.start(name.unwrap_or(&empty), level, depth, leaf, leaf_style);
+		let cont_leaf = if leaf == END { " " } else { INSIDE };
+		let after = self.start(&empty, None, depth, cont_leaf, self.palette.border);
+
+		let text = match name {
+			Some(name) if self.column().is_none() => {
+				if text.is_empty() {
+					name.styled().to_owned()
+				} else {
+					format!("{} {text}", name.styled())
+				}
+			}
+			_ => text.to_owned(),
+		};
+
+		let room = self.cols.map_or(usize::MAX, |cols| {
+			cols.saturating_sub(start.width()).max(12)
+		});
+
+		let mut first = true;
+		for raw_line in text.split('\n') {
+			let cleaned = if self.mode == ColorMode::None {
+				plain(raw_line)
+			} else {
+				styled(raw_line)
+			};
+			for wrapped in wrap_styled(&cleaned, room) {
+				let prefix = if first { &start } else { &after };
+				let rendered = format!("{}{wrapped}", prefix.styled());
+				self.out.push_str(rendered.trim_end());
+				self.out.push('\n');
+				first = false;
+			}
+		}
+	}
 }
 
 impl<W> TreeLayer<W> {
 	pub fn new(writer: W) -> Self {
+		let mode = color_mode();
 		Self {
 			writer,
-			color: std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-			last: Mutex::new(vec![]),
+			mode,
+			palette: Palette::for_mode(mode),
+			cols_override: None,
+			last: Mutex::new(None),
 		}
 	}
 
-	fn sgr(&self, code: &str) -> String {
-		if self.color {
-			format!("\x1b[{code}")
-		} else {
-			String::new()
+	#[cfg(test)]
+	fn with_test_config(writer: W, mode: ColorMode, cols: Option<usize>) -> Self {
+		Self {
+			writer,
+			mode,
+			palette: Palette::for_mode(mode),
+			cols_override: Some(cols),
+			last: Mutex::new(None),
 		}
 	}
 
-	fn name_col(&self, mut target: &str, code: &str) -> String {
-		let w = NAME_LIMIT;
-		if target.len() > w {
-			target = &target[..w];
-		}
-		if self.color {
-			format!("\x1b[{code}\x1b[1m{target:>w$}\x1b[0m")
-		} else {
-			format!("{target:>w$}")
+	fn page(&self) -> Page {
+		Page {
+			mode: self.mode,
+			palette: self.palette,
+			cols: self.cols_override.unwrap_or_else(terminal_cols),
+			out: String::new(),
 		}
 	}
+}
 
-	fn print_ancestors<S>(
-		&self,
-		scope: Option<Scope<'_, S>>,
-		out: &mut String,
-	) -> (usize, MutexGuard<'_, Vec<Id>>)
-	where
-		S: Subscriber + for<'a> LookupSpan<'a>,
-	{
-		let scope: Vec<_> = scope.map(|s| s.from_root().collect()).unwrap_or_default();
-
-		let mut last = self.last.lock().expect("poison");
-
-		let skip = scope
-			.iter()
-			.enumerate()
-			.take_while(|(i, s)| last.get(*i) == Some(&s.id()))
-			.count();
-
-		for (depth, span) in scope.iter().enumerate().skip(skip) {
-			let ext = span.extensions();
-			let Some(data) = ext.get::<SpanData>() else {
-				continue;
+/// Prints any ancestor spans that have not opened yet. Returns `(depth, last_just_opened)`.
+fn open<S>(page: &mut Page, scope: &[SpanRef<'_, S>], with_last: bool) -> (usize, bool)
+where
+	S: for<'a> LookupSpan<'a>,
+{
+	let mut depth = 0usize;
+	let mut opened = false;
+	for (index, span) in scope.iter().enumerate() {
+		let extensions = span.extensions();
+		let Some(data) = extensions.get::<SpanData>() else {
+			continue;
+		};
+		depth += 1;
+		opened = !data.opened.swap(true, Ordering::Relaxed);
+		if opened && (with_last || index + 1 < scope.len()) {
+			let label = data.label();
+			let col = page.column().unwrap_or(MAX_LABEL);
+			let name =
+				label.render_line(page.palette, page.palette.subtle, page.palette.muted, col);
+			let rest = format_fields(page.palette, &label.log_fields());
+			let leaf_style = if data.failed.load(Ordering::Relaxed) {
+				page.palette.error
+			} else {
+				page.palette.accent
 			};
-			let newly_open = !data.opened.swap(true, Ordering::Relaxed);
-			let _ = writeln!(
-				out,
-				"{} {}{}{} {}{}{}",
-				self.name_col(span.metadata().target(), "44m"),
-				self.sgr("35m"),
-				gutter(depth, if newly_open { '>' } else { '.' }),
-				self.sgr("1m"),
-				span.name(),
-				data.fields,
-				self.sgr("0m"),
-			);
+			page.row(Some(&name), None, depth, START, leaf_style, &rest);
 		}
-
-		*last = scope.iter().map(|v| v.id()).collect();
-
-		(scope.len(), last)
 	}
+	(depth, opened)
 }
 
 impl<S, W> Layer<S> for TreeLayer<W>
@@ -165,71 +318,462 @@ where
 		let span = ctx.span(id).expect("new span exists");
 		let mut fields = Fields::default();
 		attrs.record(&mut fields);
+		let label = Label::new(span.name(), fields.rest);
 		span.extensions_mut().insert(SpanData {
-			fields: fields.rest,
-			started: Instant::now(),
+			failed: AtomicBool::new(label.failed()),
+			label: Mutex::new(label),
+			created: Instant::now(),
+			entered: OnceLock::new(),
 			opened: AtomicBool::new(false),
+			inside: Mutex::default(),
+			transferred_bytes: AtomicU64::new(0),
 		});
 	}
 
-	fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-		let mut out = String::new();
-
-		let scope = ctx.event_scope(event);
-		let (pad, _last) = self.print_ancestors(scope, &mut out);
-
+	fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+		let Some(span) = ctx.span(id) else { return };
 		let mut fields = Fields::default();
-		event.record(&mut fields);
-		let message = fields.render();
+		values.record(&mut fields);
+		if let Some(data) = span.extensions().get::<SpanData>() {
+			let mut label = data.label.lock().unwrap_or_else(|e| e.into_inner());
+			label.record(fields.rest);
+			data.failed.fetch_or(label.failed(), Ordering::Relaxed);
+		}
+	}
+
+	fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+		let Some(span) = ctx.span(id) else { return };
+		let now = Instant::now();
+		for ancestor in span.scope() {
+			let extensions = ancestor.extensions();
+			let Some(data) = extensions.get::<SpanData>() else {
+				continue;
+			};
+			if data.entered.set(now).is_err() {
+				break;
+			}
+		}
+	}
+
+	fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+		let mut event_fields = Fields::default();
+		event.record(&mut event_fields);
 		let meta = event.metadata();
-		for (i, message) in message.split('\n').enumerate() {
-			// Event line: black bg + colored target column, then indent + message.
-			let _ = writeln!(
-				out,
-				"{}{}{}{}{}",
-				self.sgr("40m"),
-				self.name_col(
-					if i == 0 { meta.target() } else { "|" },
-					level_code(meta.level())
-				),
-				self.sgr("0m"),
-				gutter(pad, ' '),
-				message,
-			);
+		let level = *meta.level();
+		let scope: Vec<_> = ctx
+			.event_scope(event)
+			.map(|scope| scope.from_root().collect())
+			.unwrap_or_default();
+
+		let mut page = self.page();
+		let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+		let (depth, opened) = open(&mut page, &scope, false);
+		let col = page.column().unwrap_or(MAX_LABEL);
+		let mut extra = Vec::new();
+
+		let (source, name) = match scope.last() {
+			Some(span) => {
+				let extensions = span.extensions();
+				let data = extensions.get::<SpanData>();
+				if level == Level::ERROR
+					&& let Some(data) = data
+				{
+					data.failed.store(true, Ordering::Relaxed);
+				}
+				let label = data.map(SpanData::label).unwrap_or_default();
+				if opened {
+					extra = label.log_fields();
+				}
+				let line =
+					label.render_line(page.palette, page.palette.subtle, page.palette.muted, col);
+				(Source::Span(span.id()), line)
+			}
+			None => {
+				let mut line = Line::default();
+				line.push_styled(page.palette.subtle, &shorten_target(meta.target(), col));
+				(Source::Target(meta.target()), line)
+			}
+		};
+		let again = !opened && last.as_ref() == Some(&source);
+
+		let raw_msg = event_fields.message.trim_end();
+		let has_ansi = raw_msg.contains('\x1b');
+		let mut message = match level {
+			Level::ERROR if !has_ansi => page.paint(page.palette.error_text, raw_msg),
+			Level::WARN if !has_ansi => page.paint(page.palette.warn_text, raw_msg),
+			Level::DEBUG => {
+				let plain_msg = page.paint(page.palette.muted, &plain_lines(raw_msg));
+				if !scope.is_empty() {
+					format!(
+						"{} {plain_msg}",
+						page.paint(page.palette.subtle, meta.target())
+					)
+				} else {
+					plain_msg
+				}
+			}
+			Level::TRACE => {
+				let plain_msg = page.paint(page.palette.subtle, &plain_lines(raw_msg));
+				if !scope.is_empty() {
+					format!(
+						"{} {plain_msg}",
+						page.paint(page.palette.border, meta.target())
+					)
+				} else {
+					plain_msg
+				}
+			}
+			_ => raw_msg.to_owned(),
+		};
+
+		event_fields.rest.extend(extra);
+		if !event_fields.rest.is_empty() {
+			let rest = format_fields(page.palette, &event_fields.rest);
+			let first = message.find('\n').unwrap_or(message.len());
+			let gap = if first == 0 { "" } else { "  " };
+			message.insert_str(first, &format!("{gap}{rest}"));
 		}
 
-		let _ = self.writer.make_writer().write_all(out.as_bytes());
+		let (leaf, leaf_style) = if opened {
+			(
+				START,
+				if level == Level::ERROR {
+					page.palette.error
+				} else {
+					page.palette.accent
+				},
+			)
+		} else {
+			(INSIDE, page.palette.border)
+		};
+
+		page.row(
+			(!again).then_some(&name),
+			Some(level),
+			depth,
+			leaf,
+			leaf_style,
+			&message,
+		);
+		*last = Some(source);
+		let _ = self.writer.make_writer().write_all(page.out.as_bytes());
 	}
 
 	fn on_close(&self, id: Id, ctx: Context<'_, S>) {
 		let Some(span) = ctx.span(&id) else { return };
-		let (opened, dur) = span
-			.extensions()
-			.get::<SpanData>()
-			.map_or((false, Duration::ZERO), |d| {
-				(d.opened.load(Ordering::Relaxed), d.started.elapsed())
-			});
-		if !opened {
+		let extensions = span.extensions();
+		let Some(data) = extensions.get::<SpanData>() else {
+			return;
+		};
+		let failed = data.failed.load(Ordering::Relaxed);
+		let label = data.label();
+		let inside = std::mem::take(&mut *data.inside.lock().unwrap_or_else(|e| e.into_inner()));
+		let own_bytes = extensions
+			.get::<Arc<TransferredBytes>>()
+			.map_or(0, |b| b.load());
+		let total_bytes = own_bytes.saturating_add(data.transferred_bytes.load(Ordering::Relaxed));
+		if let Some(parent) = span.parent()
+			&& let Some(parent_data) = parent.extensions().get::<SpanData>()
+		{
+			let mut tallies = parent_data.inside.lock().unwrap_or_else(|e| e.into_inner());
+			add_tally(&mut tallies, label.name(), 1, failed.into());
+			for tally in &inside {
+				add_tally(&mut tallies, &tally.name, tally.ended, tally.failed);
+			}
+			if total_bytes > 0 {
+				parent_data
+					.transferred_bytes
+					.fetch_add(total_bytes, Ordering::Relaxed);
+			}
+		}
+		if !data.opened.load(Ordering::Relaxed) {
 			return;
 		}
 
-		let mut out = String::new();
-		let (_pad, _last) = self.print_ancestors(ctx.span_scope(&id), &mut out);
+		let mut page = self.page();
+		let scope: Vec<_> = span.scope().from_root().collect();
+		let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+		let (depth, _) = open(&mut page, &scope, true);
+		let source = Source::Span(id);
+		let col = page.column().unwrap_or(MAX_LABEL);
+		let name = label.render_line(page.palette, page.palette.subtle, page.palette.muted, col);
+		let again = last.as_ref() == Some(&source);
 
-		let depth = span.scope().skip(1).count(); // ancestors == depth
-		let _ = writeln!(
-			out,
-			"{} {}{}{} {}{} (Done in {}){}",
-			self.name_col(span.metadata().target(), "44m"),
-			self.sgr("35m"),
-			gutter(depth, '<'),
-			self.sgr("1m"),
-			span.name(),
-			self.sgr("22m"),
-			fmt_dur(dur),
-			self.sgr("0m"),
+		let dur = data.entered.get().unwrap_or(&data.created).elapsed();
+		let time = fmt_dur(dur);
+		let mut text = if failed {
+			page.paint(page.palette.error, &format!("\u{2717} failed after {time}"))
+		} else {
+			page.paint(page.palette.muted, &format!("done in {time}"))
+		};
+		text.push_str(&format_summary(&page, inside, total_bytes, dur));
+
+		let leaf_style = if failed {
+			page.palette.error
+		} else {
+			page.palette.border
+		};
+		page.row(
+			(!again).then_some(&name),
+			None,
+			depth,
+			END,
+			leaf_style,
+			&text,
 		);
+		*last = None;
+		let _ = self.writer.make_writer().write_all(page.out.as_bytes());
+	}
+}
 
-		let _ = self.writer.make_writer().write_all(out.as_bytes());
+fn plain_lines(text: &str) -> String {
+	text.split('\n').map(plain).collect::<Vec<_>>().join("\n")
+}
+
+fn format_summary(page: &Page, mut inside: Vec<Tally>, total_bytes: u64, dur: Duration) -> String {
+	inside.retain(|t| t.ended > 1 || t.failed > 0);
+	inside.sort_by_key(|t| std::cmp::Reverse(t.ended));
+	let mut out = String::new();
+	for tally in inside.iter().take(MAX_KINDS) {
+		out.push_str(&page.paint(page.palette.border, " \u{00b7} "));
+		out.push_str(&page.paint(page.palette.subtle, &format!("{} ", tally.name)));
+		out.push_str(&page.paint(page.palette.muted, &tally.ended.to_string()));
+		if tally.failed > 0 {
+			out.push_str(&page.paint(page.palette.error, &format!(" ({} failed)", tally.failed)));
+		}
+	}
+	if total_bytes > 0 {
+		out.push_str(&page.paint(page.palette.border, " \u{00b7} "));
+		let label = if dur.as_millis() >= 50 {
+			let bps = total_bytes as f64 / dur.as_secs_f64();
+			format!("\u{2193} {} ({})", fmt_bytes(total_bytes), fmt_rate(bps))
+		} else {
+			format!("\u{2193} {}", fmt_bytes(total_bytes))
+		};
+		out.push_str(&page.paint(page.palette.info, &label));
+	}
+	out
+}
+
+fn fmt_bytes(b: u64) -> String {
+	const KIB: f64 = 1024.0;
+	const MIB: f64 = 1024.0 * 1024.0;
+	const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+	let f = b as f64;
+	if f >= GIB {
+		format!("{:.1} GiB", f / GIB)
+	} else if f >= MIB {
+		format!("{:.1} MiB", f / MIB)
+	} else if f >= KIB {
+		format!("{:.0} KiB", f / KIB)
+	} else {
+		format!("{b} B")
+	}
+}
+
+fn fmt_rate(bps: f64) -> String {
+	const KIB: f64 = 1024.0;
+	const MIB: f64 = 1024.0 * 1024.0;
+	const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+	if bps >= GIB {
+		format!("{:.1}G/s", bps / GIB)
+	} else if bps >= MIB {
+		let m = bps / MIB;
+		if m >= 100.0 {
+			format!("{:.0}M/s", m)
+		} else {
+			format!("{:.1}M/s", m)
+		}
+	} else {
+		format!("{:.0}K/s", (bps / KIB).max(1.0))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io;
+	use std::sync::{Arc, Mutex};
+
+	use goodlog_terminal::ColorMode;
+	use goodlog_terminal::text::{plain, width};
+	use tracing::{error, info, info_span, warn};
+	use tracing_subscriber::layer::SubscriberExt as _;
+
+	use super::TreeLayer;
+
+	#[derive(Clone, Default)]
+	struct Buf(Arc<Mutex<Vec<u8>>>);
+
+	impl io::Write for Buf {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(buf);
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+		type Writer = Self;
+
+		fn make_writer(&'a self) -> Self::Writer {
+			self.clone()
+		}
+	}
+
+	fn capture(mode: ColorMode, cols: Option<usize>, f: impl FnOnce()) -> String {
+		let buf = Buf::default();
+		let layer = TreeLayer::with_test_config(buf.clone(), mode, cols);
+		let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+		f();
+		String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+	}
+
+	#[test]
+	fn names_a_span_once_until_another_writes_and_keeps_levels() {
+		let text = capture(ColorMode::None, Some(100), || {
+			let host = info_span!("deploying", host = "prod-eu");
+			let one = info_span!(parent: &host, "building", drv = "openssl-3.6.0", on = "b-01");
+			let two = info_span!(parent: &host, "building", drv = "rustc-1.88.0");
+			one.in_scope(|| info!("first"));
+			one.in_scope(|| info!(size = 2, "second\nline"));
+			two.in_scope(|| warn!("\x1b[31mcompiler warning\x1b[0m"));
+			one.in_scope(|| error!("third"));
+			drop((one, two));
+		});
+		assert!(!text.contains('\x1b'));
+		let lines: Vec<&str> = text.lines().collect();
+		assert!(
+			lines[0].contains("deploying prod-eu \u{2502}     \u{256d}"),
+			"{lines:?}"
+		);
+		assert!(
+			lines[1]
+				.contains("building openssl-3.6.0 \u{2502} INF \u{2502} \u{256d} first  on=b-01"),
+			"{lines:?}"
+		);
+		// Second line from same span does NOT repeat the span name!
+		assert!(
+			!lines[2].contains("openssl-3.6.0")
+				&& lines[2].contains("INF \u{2502} \u{2502} second  size=2"),
+			"{lines:?}"
+		);
+		assert!(lines[3].contains("\u{2502} \u{2502} line"), "{lines:?}");
+		// Context switch to `two` re-prints the left column.
+		assert!(
+			lines[4]
+				.contains("building rustc-1.88.0 \u{2502} WRN \u{2502} \u{256d} compiler warning"),
+			"{lines:?}"
+		);
+		// Switch back to `one` re-prints its name and marks ERR.
+		assert!(
+			lines[5].contains("building openssl-3.6.0 \u{2502} ERR \u{2502} \u{2502} third"),
+			"{lines:?}"
+		);
+		// Closing `one` immediately after its own line omits repeated name and shows failure.
+		assert!(
+			!lines[6].contains("openssl-3.6.0")
+				&& lines[6].contains("\u{2502} \u{2570} \u{2717} failed after"),
+			"{lines:?}"
+		);
+		// Closing `host` includes the child tally (`building 2 (1 failed)`).
+		assert!(
+			lines.last().unwrap().contains("deploying prod-eu")
+				&& lines.last().unwrap().contains("building 2 (1 failed)"),
+			"{lines:?}"
+		);
+	}
+
+	#[test]
+	fn narrow_terminal_inlines_span_name_and_respects_width() {
+		let text = capture(ColorMode::None, Some(56), || {
+			let s = info_span!("building", drv = "openssl-3.6.0");
+			s.in_scope(|| {
+				info!(
+					"Compiling 184 translation units with hardened flags and thin LTO profile enabled"
+				);
+				warn!("deprecated configure option");
+			});
+		});
+		assert!(!text.contains('\x1b'));
+		for line in text.lines() {
+			assert!(width(line) <= 56, "overflowed 56 cols: {line:?}");
+		}
+		assert!(text.contains("INF \u{256d} building openssl-3.6.0 Compiling"));
+		assert!(text.contains("WRN \u{2502} deprecated configure option"));
+	}
+
+	#[test]
+	fn preserves_embedded_ansi_across_wrap_in_truecolor() {
+		let text = capture(ColorMode::TrueColor, Some(52), || {
+			let s = info_span!("building", drv = "openssl");
+			s.in_scope(|| {
+				warn!("\x1b[33mwarning:\x1b[0m \x1b[1mvariable `ctx` is unused across multiple lines of compiler output\x1b[0m");
+			});
+		});
+		assert!(text.contains("\x1b[33m"));
+		for line in text.lines() {
+			assert!(width(&plain(line)) <= 52, "overflow: {:?}", plain(line));
+		}
+	}
+
+	#[test]
+	fn piped_mode_does_not_soft_wrap() {
+		let text = capture(ColorMode::None, None, || {
+			let long = "word ".repeat(40);
+			info!(target: "fleet::deploy", "{long}");
+		});
+		assert_eq!(text.lines().count(), 1);
+		assert!(text.contains("fleet::deploy \u{2502} INF"));
+	}
+
+	#[test]
+	fn span_timer_starts_when_entered() {
+		let text = capture(ColorMode::None, Some(100), || {
+			let outer = info_span!("outer");
+			std::thread::sleep(std::time::Duration::from_millis(250));
+			info_span!(parent: &outer, "inner").in_scope(|| info!("started"));
+			std::thread::sleep(std::time::Duration::from_millis(120));
+		});
+		// Outer waited 250ms before anything entered it, then ran ~120ms -> should be < 240ms!
+		let last = text.lines().last().unwrap();
+		assert!(last.contains("outer") && last.contains("done in"), "{last}");
+	}
+
+	#[cfg(feature = "progress")]
+	#[test]
+	fn closing_summary_includes_anti_double_counted_transferred_bytes() {
+		use goodlog_progress::{ProgressLayer, SpanExt as _};
+
+		let buf = Buf::default();
+		let layer = TreeLayer::with_test_config(buf.clone(), ColorMode::None, Some(120));
+		let reg = tracing_subscriber::registry()
+			.with(layer)
+			.with(ProgressLayer::new());
+		let _guard = tracing::subscriber::set_default(reg);
+
+		{
+			let deploy = info_span!("deploying", host = "prod");
+			deploy.in_scope(|| info!("start"));
+			let copy = info_span!(parent: &deploy, "copying", from = "cache", unit = "bytes");
+			let a = info_span!(parent: &copy, "transferring", name = "a", unit = "bytes");
+			let b = info_span!(parent: &copy, "transferring", name = "b", unit = "bytes");
+			a.pb_set_position(10 * 1024 * 1024);
+			b.pb_set_position(20 * 1024 * 1024);
+			// Umbrella reports the combined 30 MiB too — must NOT be double-counted as 60 MiB!
+			copy.pb_set_position(30 * 1024 * 1024);
+			drop((a, b, copy));
+		}
+
+		let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+		let last = text.lines().last().unwrap();
+		assert!(
+			text.contains("deploying prod")
+				&& last.contains("transferring 2")
+				&& last.contains("\u{2193} 30.0 MiB"),
+			"expected anti-double-counted 30.0 MiB in closing summary, got:\n{text}"
+		);
 	}
 }

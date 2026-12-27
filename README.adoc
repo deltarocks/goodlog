@@ -38,6 +38,34 @@ lock. Nothing waits for a prompt to be answered.
 * The terminal is restored when the prompt closes, and when the process exits, aborts or
   is ended by a signal, except by `SIGKILL`.
 
+== Span Conventions
+
+`goodlog-subscriber` and `goodlog-progress` read standard `tracing` spans and fields
+generically, with no tool-specific hooks:
+
+[cols="1,3",options="header"]
+|===
+|Signal |Convention
+
+|Span name & identity
+|Name the span after the kind of work (`"building"`, `"copying"`, `"transferring"`, `"evaluating"`). The first non-numeric, non-struct field (e.g. `drv`, `name`, `file`, `flake`) identifies the item; `/nix/store/<32-char-hash>-` and `.drv` are stripped automatically.
+
+|Dependencies & waiting
+|Wire `dependent.follows_from(&dependency)` and call `pb_start()` on queued spans without entering them yet. Enter the span (`.in_scope(...)` / `.instrument(...)`) when work begins so waiting items show `waiting for N` with paused clocks and shared dependencies appear once as `also for …`.
+
+|Byte transfers
+|Set `unit = "bytes"` on byte-progress spans (both inner transfers and any outer umbrella) and report bytes via `pb_set_length` / `pb_set_position` / `pb_inc`. Byte spans show remaining size, total, and live rate without a bar; nested byte spans suppress double-counting on their umbrella. Spans without `unit = "bytes"` always render as unitless bars (showing `pos/len` up to `99`, bar only above `99`, never `%`).
+
+|Endpoints
+|Use `on` (or `host` / `builder`) for build location (`@build-01`), and `from` / `to` for transfers (`cache → build-02`, `← cache`, `→ attic`). When a span has no other identifying field, the endpoint becomes its identity.
+
+|Failures
+|Emit an `ERROR` event inside the span or record a non-empty `error` field. The span turns red, keeps its live bar while open, and stays pinned in the tree after closing until the session finishes.
+
+|Fallback links
+|When a producer cannot hold a `Span` handle to the dependent, `needed_by` (or `dep_of`) links the span visually under a live span with that identity, and `chain = "a > b"` shows a compact inline breadcrumb. Prefer `follows_from` whenever both spans exist in the same process.
+|===
+
 == Development
 
 [source,sh]
