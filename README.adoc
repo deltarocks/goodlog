@@ -1,0 +1,48 @@
+= goodlog
+
+Logs, progress bars and prompts of a command line program, sharing one terminal, and
+its OpenTelemetry export.
+
+[cols="1,3"]
+|===
+|Crate |What it does
+
+|`goodlog-subscriber` |Sets it all up: `setup_logging(&LogOpts)`. Logs are a tree of spans. The feature `progress` adds the bars
+|`goodlog-progress` |A progress bar for each open tracing span. `SpanExt` sets its message, length and position
+|`goodlog-prompt` |`ask` shows a choice, a text field or a message below the bars
+|`goodlog-terminal` |Owns the bottom of the terminal, which the others draw through
+|`opentelemetry-exporter-env` |OpenTelemetry exporters from the standard environment variables and flags
+|===
+
+== Sharing The Terminal
+
+`goodlog-terminal` keeps the bars and the prompt as the last lines of the terminal. To
+print a log line it erases them, prints, and draws them again, in one write and with one
+lock. Nothing waits for a prompt to be answered.
+
+* Anything that a program prints while bars or prompts are open has to go through
+  `goodlog_terminal::writer`. Text written past it leaves marks on the bars.
+* The prompt gets its rows first. The bars get what is left, and three rows stay for logs.
+* The logs may go to a file. The prompt then still opens in the terminal of the process.
+
+== Prompts
+
+* The keys come from the terminal of the process, not from its stdin. A program that
+  reads its terminal itself must not do so while it asks.
+* What was typed before the prompt opened is dropped, and a pasted line break doesn't
+  accept anything.
+* Several prompts are shown one after another. Dropping the future of `ask` closes its
+  prompt.
+* Escape cancels the prompt. Ctrl+C also interrupts the process, as without a prompt.
+* Without a terminal, in the background, or with `TERM=dumb`, `ask` fails at once.
+* The terminal is restored when the prompt closes, and when the process exits, aborts or
+  is ended by a signal, except by `SIGKILL`.
+
+== Development
+
+[source,sh]
+----
+nix develop
+cargo test --workspace
+nix fmt
+----

@@ -1,0 +1,13 @@
+[package]
+name = "goodlog-progress"
+description = "Progress bars from tracing spans, sharing the terminal with logs and prompts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+goodlog-terminal.workspace = true
+human-repr.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

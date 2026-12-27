@@ -1,0 +1,11 @@
+[package]
+name = "goodlog-terminal"
+description = "Lets logs, progress bars and prompts share one terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nix.workspace = true
+unicode-width.workspace = true

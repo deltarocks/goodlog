@@ -1,0 +1,16 @@
+[package]
+name = "goodlog-prompt"
+description = "Questions, choices and hidden input below the logs and progress bars of a program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+goodlog-terminal.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nix.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

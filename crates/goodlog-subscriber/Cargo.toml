@@ -1,0 +1,31 @@
+[package]
+name = "goodlog-subscriber"
+description = "Tree logs, progress bars and OpenTelemetry behind one call"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+goodlog-terminal.workspace = true
+tracing-subscriber.workspace = true
+
+# Tokio-console
+console-subscriber = { workspace = true, optional = true }
+
+# Progress
+goodlog-progress = { workspace = true, optional = true }
+
+# OTEL
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+opentelemetry.workspace = true
+opentelemetry-appender-tracing.workspace = true
+opentelemetry-exporter-env.workspace = true
+opentelemetry_sdk.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+
+[features]
+progress = ["dep:goodlog-progress"]
+tokio-console = ["dep:console-subscriber"]
