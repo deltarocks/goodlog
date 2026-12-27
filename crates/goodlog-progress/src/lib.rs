@@ -52,6 +52,10 @@ struct Bar {
 	dep_failed: bool,
 	has_failed_child: bool,
 	counted_failure: bool,
+	/// `(span_name, value)` of skipped/cancelled child spans counted under this bar, so a
+	/// succeeding retry of this bar (or of a matching sibling under the same parent) can clear
+	/// those skipped counts even after the skipped rows have aged out.
+	skipped_under: Vec<(String, String)>,
 	label: Label,
 	message: String,
 	length: Option<u64>,
@@ -344,50 +348,93 @@ impl Bars {
 		}
 	}
 
-	/// Drops previously failed attempt(s) of the same work when a retry succeeds, decrementing the
-	/// failure count and unpinning the superseded red row(s) and their failed descendants.
-	fn recover_failures(&mut self, name: &str, value: &str, has_attempt: bool) {
-		if value.is_empty() && !has_attempt {
+	/// Drops previously failed attempt(s) of the same work within the same job (same parent span,
+	/// or explicit `attempt` at top level) when a retry succeeds, clearing their failure counts,
+	/// any skipped/cancelled siblings under those failed attempts, and any matching skipped
+	/// sibling directly under the same parent. Never matches across different parent spans/hosts.
+	fn recover_retry(&mut self, parent: Option<u64>, name: &str, value: &str, has_attempt: bool) {
+		if (value.is_empty() && !has_attempt) || (parent.is_none() && !has_attempt) {
 			return;
 		}
+
+		// 1. Recover matching failed attempt(s) with the exact same parent span.
 		let mut to_recover: Vec<u64> = self
 			.list
 			.iter()
 			.filter(|b| {
-				b.failed && b.ended.is_some() && b.label.name() == name && b.label.value() == value
+				b.failed
+					&& b.ended.is_some()
+					&& b.parent == parent
+					&& b.label.name() == name
+					&& b.label.value() == value
 			})
 			.map(|b| b.key)
 			.collect();
-		if to_recover.is_empty() {
-			return;
-		}
-		// Also recover any closed failed spans pinned underneath the recovered attempt(s).
+
+		// Walk all closed descendants pinned/lingering underneath the recovered failed attempt(s).
 		let mut idx = 0;
 		while idx < to_recover.len() {
 			let pkey = to_recover[idx];
 			idx += 1;
 			for bar in &self.list {
-				if bar.failed
-					&& bar.ended.is_some()
-					&& bar.parent == Some(pkey)
-					&& !to_recover.contains(&bar.key)
+				if bar.ended.is_some() && bar.parent == Some(pkey) && !to_recover.contains(&bar.key)
 				{
 					to_recover.push(bar.key);
 				}
 			}
 		}
+
+		let mut recovered_skipped_kinds: Vec<String> = Vec::new();
 		for key in to_recover {
 			let Some(pos) = self.list.iter().position(|b| b.key == key) else {
 				continue;
 			};
-			let counted = self.list[pos].counted_failure;
+			let counted_fail = self.list[pos].counted_failure;
 			let kind_name = self.list[pos].label.name().to_owned();
+			let skipped_under = std::mem::take(&mut self.list[pos].skipped_under);
+			for (sk_kind, _) in skipped_under {
+				recovered_skipped_kinds.push(sk_kind);
+			}
 			self.remove(key);
-			if counted {
+			if counted_fail {
 				let kind = self.kind(&kind_name);
 				kind.failed = kind.failed.saturating_sub(1);
 			}
 		}
+
+		// 2. Also recover any matching skipped/cancelled sibling directly under the same parent.
+		if let Some(pkey) = parent {
+			if let Some(pbar) = self.list.iter_mut().find(|b| b.key == pkey) {
+				let before = pbar.skipped_under.len();
+				pbar.skipped_under
+					.retain(|(k, v)| !(k == name && v == value));
+				let cleared = before - pbar.skipped_under.len();
+				for _ in 0..cleared {
+					recovered_skipped_kinds.push(name.to_owned());
+				}
+			}
+			let lingering_skipped: Vec<u64> =
+				self.list
+					.iter()
+					.filter(|b| {
+						!b.failed
+							&& b.ended.is_some() && b.state() == State::Skipped
+							&& b.parent == Some(pkey)
+							&& b.label.name() == name
+							&& b.label.value() == value
+					})
+					.map(|b| b.key)
+					.collect();
+			for key in lingering_skipped {
+				self.remove(key);
+			}
+		}
+
+		for sk_kind in recovered_skipped_kinds {
+			let kind = self.kind(&sk_kind);
+			kind.skipped = kind.skipped.saturating_sub(1);
+		}
+
 		// Refresh `has_failed_child` on open spans if all their failed children were recovered.
 		let remaining_failed_parents: Vec<Option<u64>> = self
 			.list
@@ -459,9 +506,14 @@ impl Bars {
 			}
 		} else if skipped {
 			self.kind(&name).skipped += 1;
+			if let Some(pkey) = parent
+				&& let Some(pbar) = self.list.iter_mut().find(|b| b.key == pkey)
+			{
+				pbar.skipped_under.push((name.clone(), value.clone()));
+			}
 		} else {
 			self.kind(&name).done += 1;
-			self.recover_failures(&name, &value, has_attempt);
+			self.recover_retry(parent, &name, &value, has_attempt);
 		}
 		if !self.open() {
 			self.list.retain(|bar| bar.id.is_some());
@@ -643,6 +695,7 @@ where
 			dep_failed: false,
 			has_failed_child: false,
 			counted_failure: false,
+			skipped_under: Vec::new(),
 			label,
 			message: String::new(),
 			length: None,
@@ -1080,12 +1133,58 @@ mod tests {
 			"db-1-system should be waiting on postgres:\n{during_fallback:#?}"
 		);
 
-		// When db-1's openssl succeeds, it recovers web-1's failed openssl attempt too!
+		// When db-1's openssl succeeds, web-1's real failure MUST stay red and counted (`✗ 1 failed`)
+		// because web-1 and db-1 are different jobs (different parent spans)!
 		drop(db_ssl);
-		let after_recovery = shown(&shared, 110, 12);
+		let after_db_done = shown(&shared, 110, 12);
 		assert!(
-			!after_recovery[0].contains("failed"),
-			"succeeding fallback of openssl-3.6.0 should clear failure count:\n{after_recovery:#?}"
+			after_db_done[0].contains("\u{2717} 1 failed"),
+			"web-1's real failure must stay counted when db-1 succeeds:\n{after_db_done:#?}"
+		);
+		assert!(
+			after_db_done
+				.iter()
+				.any(|l| l.contains("\u{2717} building openssl-3.6.0")),
+			"web-1's red row must stay pinned when db-1 succeeds:\n{after_db_done:#?}"
+		);
+	}
+
+	#[test]
+	fn two_jobs_same_subject_keeps_real_failure_red_and_counted() {
+		let (shared, _guard) = start();
+		let fleet = info_span!("fleet", env = "prod");
+		let _f = fleet.enter();
+		let web = info_span!(parent: &fleet, "deploying", host = "web-1");
+		let db = info_span!(parent: &fleet, "deploying", host = "db-1");
+		let _w = web.enter();
+		let _d = db.enter();
+
+		// web-1 fails openssl for good.
+		let web_ssl = info_span!(
+			parent: &web,
+			"building",
+			drv = "openssl-3.6.0",
+			error = "builder failed"
+		);
+		web_ssl.in_scope(|| ());
+		drop(web_ssl);
+
+		// db-1 builds the same openssl under its own parent span and succeeds.
+		let db_ssl = info_span!(parent: &db, "building", drv = "openssl-3.6.0");
+		db_ssl.in_scope(|| ());
+		drop(db_ssl);
+
+		let lines = shown(&shared, 110, 12);
+		assert!(
+			lines[0].contains("\u{2717} 1 failed") && lines[0].contains("\u{2713} 1 done"),
+			"real failure in web-1 must stay counted alongside db-1's success:\n{lines:#?}"
+		);
+		assert!(
+			lines
+				.iter()
+				.any(|l| l.contains("\u{2717} building openssl-3.6.0")
+					&& l.contains("builder failed")),
+			"web-1's failed row must remain pinned and red:\n{lines:#?}"
 		);
 	}
 
@@ -1165,20 +1264,29 @@ mod tests {
 	}
 
 	#[test]
-	fn nested_failures_count_once_and_retry_recovery_clears_failure() {
+	fn nested_failures_count_once_and_retry_recovery_clears_failure_and_cancelled_sibling() {
 		let (shared, _guard) = start();
 		let deploy = info_span!("deploying", host = "demo");
 		let _g = deploy.enter();
 
-		// 1. 4-level cascade: building -> fetching inputs -> copying -> transferring.
-		// All 4 fail, but it is ONE root failure, so header must report `✗ 1 failed`, not 4!
+		// 1. 4-level cascade with a cancelled sibling transfer inside the failed copy:
+		//    building -> fetching inputs -> copying -> {transferring glibc (failed), transferring openssl (cancelled)}.
+		// Must count as 1 failed (not 3) and 1 skipped.
 		let build = info_span!(parent: &deploy, "building", drv = "openssl-3.6.0");
 		let fetch1 = info_span!(parent: &build, "fetching inputs", drv = "openssl-3.6.0");
 		let copy1 = info_span!(parent: &fetch1, "copying", what = "inputs of openssl-3.6.0");
 		let tx1 =
 			info_span!(parent: &copy1, "transferring", name = "glibc-2.42", error = "refused");
+		let tx_sib = info_span!(
+			parent: &copy1,
+			"transferring",
+			name = "openssl-3.6.0.tar.gz",
+			cancelled = tracing::field::Empty
+		);
 		tx1.in_scope(|| ());
 		drop(tx1);
+		tx_sib.in_scope(|| tx_sib.record("cancelled", true));
+		drop(tx_sib);
 		copy1.in_scope(|| error!("copy failed"));
 		drop(copy1);
 		fetch1.in_scope(|| error!("fetch failed"));
@@ -1186,24 +1294,40 @@ mod tests {
 
 		let after_fail = shown(&shared, 110, 12);
 		assert!(
-			after_fail[0].contains("\u{2717} 1 failed"),
-			"nested copy failure should count as 1 failed, not 3:\n{after_fail:#?}"
+			after_fail[0].contains("\u{2717} 1 failed")
+				&& after_fail[0].contains("\u{2298} 1 skipped"),
+			"nested copy failure should count as 1 failed + 1 skipped:\n{after_fail:#?}"
 		);
 
-		// 2. Retry succeeds for the same work -> drops the failure from the count and unpins it!
+		// Simulate the cancelled sibling aging out past LINGER before the retry completes.
+		{
+			let mut bars = shared.bars();
+			for bar in &mut bars.list {
+				if bar.cancelled {
+					bar.ended = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+				}
+			}
+		}
+		let _ = shown(&shared, 110, 12);
+
+		// 2. Retry succeeds under the exact same parent (`build`) -> clears BOTH failure AND
+		//    the earlier cancelled sibling's skipped count, and unpins the failed rows!
 		let fetch2 =
 			info_span!(parent: &build, "fetching inputs", drv = "openssl-3.6.0", attempt = 2);
 		let copy2 = info_span!(parent: &fetch2, "copying", what = "inputs of openssl-3.6.0");
 		let tx2 = info_span!(parent: &copy2, "transferring", name = "glibc-2.42");
+		let tx2_sib = info_span!(parent: &copy2, "transferring", name = "openssl-3.6.0.tar.gz");
 		tx2.in_scope(|| ());
+		tx2_sib.in_scope(|| ());
 		drop(tx2);
+		drop(tx2_sib);
 		drop(copy2);
 		drop(fetch2);
 
 		let after_retry = shown(&shared, 110, 12);
 		assert!(
-			!after_retry[0].contains("failed"),
-			"successful retry should clear failed count:\n{after_retry:#?}"
+			!after_retry[0].contains("failed") && !after_retry[0].contains("skipped"),
+			"successful retry under same parent should clear both failed and skipped counts:\n{after_retry:#?}"
 		);
 		assert!(
 			!after_retry.iter().any(|l| l.contains('\u{2717}')),

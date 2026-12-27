@@ -55,6 +55,15 @@ impl Visit for Fields {
 	}
 }
 
+struct FailedAttempt {
+	name: String,
+	value: String,
+	/// Innermost failed span kinds counted during this failed attempt.
+	inner_failed: Vec<String>,
+	/// Skipped/cancelled descendant count recorded during this failed attempt.
+	skipped: usize,
+}
+
 struct SpanData {
 	label: Mutex<Label>,
 	created: Instant,
@@ -64,9 +73,11 @@ struct SpanData {
 	has_failed_child: AtomicBool,
 	cancelled: AtomicBool,
 	inside: Mutex<Vec<Tally>>,
-	/// Innermost failed subjects `(span_name, value)` recorded under this span so a succeeding
-	/// retry of the same subject can decrement `Tally::failed`.
-	failed_subjects: Mutex<Vec<(String, String)>>,
+	/// Failed direct child attempts under this span, so a succeeding retry under the *exact same*
+	/// parent span clears their failure & skipped counts without ever crossing to another job.
+	failed_attempts: Mutex<Vec<FailedAttempt>>,
+	/// Innermost failed span kinds accumulated inside this span (rolled up if this span fails).
+	own_failed_kinds: Mutex<Vec<String>>,
 	skipped: AtomicUsize,
 	transferred_bytes: AtomicU64,
 }
@@ -334,7 +345,8 @@ where
 			entered: OnceLock::new(),
 			opened: AtomicBool::new(false),
 			inside: Mutex::default(),
-			failed_subjects: Mutex::default(),
+			failed_attempts: Mutex::default(),
+			own_failed_kinds: Mutex::default(),
 			skipped: AtomicUsize::new(0),
 			transferred_bytes: AtomicU64::new(0),
 		});
@@ -482,9 +494,9 @@ where
 		let cancelled = data.cancelled.load(Ordering::Relaxed);
 		let label = data.label();
 		let inside = std::mem::take(&mut *data.inside.lock().unwrap_or_else(|e| e.into_inner()));
-		let mut own_failed_subjects = std::mem::take(
+		let mut own_failed_kinds = std::mem::take(
 			&mut *data
-				.failed_subjects
+				.own_failed_kinds
 				.lock()
 				.unwrap_or_else(|e| e.into_inner()),
 		);
@@ -501,10 +513,15 @@ where
 			&& let Some(parent_data) = parent.extensions().get::<SpanData>()
 		{
 			let mut tallies = parent_data.inside.lock().unwrap_or_else(|e| e.into_inner());
-			let mut parent_failed = parent_data
-				.failed_subjects
+			let mut parent_attempts = parent_data
+				.failed_attempts
 				.lock()
 				.unwrap_or_else(|e| e.into_inner());
+			let mut parent_failed_kinds = parent_data
+				.own_failed_kinds
+				.lock()
+				.unwrap_or_else(|e| e.into_inner());
+
 			if skipped {
 				parent_data.skipped.fetch_add(1, Ordering::Relaxed);
 			} else if failed {
@@ -512,16 +529,54 @@ where
 				let count_failure = usize::from(!has_failed_child);
 				parent_data.has_failed_child.store(true, Ordering::Relaxed);
 				add_tally(&mut tallies, label.name(), 1, count_failure);
-				if count_failure > 0 && (!label.value().is_empty() || label.has_attempt()) {
-					own_failed_subjects.push((label.name().to_owned(), label.value().to_owned()));
+				if count_failure > 0 {
+					own_failed_kinds.push(label.name().to_owned());
+				}
+				if !label.value().is_empty() || label.has_attempt() {
+					parent_attempts.push(FailedAttempt {
+						name: label.name().to_owned(),
+						value: label.value().to_owned(),
+						inner_failed: own_failed_kinds.clone(),
+						skipped: child_skipped,
+					});
 				}
 			} else {
 				add_tally(&mut tallies, label.name(), 1, 0);
+				// Scoped retry recovery: clear earlier failed attempt(s) ONLY under this exact
+				// same parent span (never across separate jobs/hosts!).
+				if !label.value().is_empty() || label.has_attempt() {
+					let mut recovered_failed: Vec<String> = Vec::new();
+					let mut recovered_skipped = 0usize;
+					parent_attempts.retain(|att| {
+						if att.name == label.name() && att.value == label.value() {
+							recovered_failed.extend(att.inner_failed.iter().cloned());
+							recovered_skipped += att.skipped;
+							false
+						} else {
+							true
+						}
+					});
+					for kind_name in recovered_failed {
+						if let Some(tally) = tallies.iter_mut().find(|t| t.name == kind_name) {
+							tally.failed = tally.failed.saturating_sub(1);
+						}
+						if let Some(pos) = parent_failed_kinds.iter().position(|k| *k == kind_name)
+						{
+							parent_failed_kinds.remove(pos);
+						}
+					}
+					if recovered_skipped > 0 {
+						let cur = parent_data.skipped.load(Ordering::Relaxed);
+						parent_data
+							.skipped
+							.store(cur.saturating_sub(recovered_skipped), Ordering::Relaxed);
+					}
+				}
 			}
 			for tally in &inside {
 				add_tally(&mut tallies, &tally.name, tally.ended, tally.failed);
 			}
-			parent_failed.extend(own_failed_subjects);
+			parent_failed_kinds.extend(own_failed_kinds);
 			if child_skipped > 0 {
 				parent_data
 					.skipped
@@ -531,30 +586,6 @@ where
 				parent_data
 					.transferred_bytes
 					.fetch_add(total_bytes, Ordering::Relaxed);
-			}
-		}
-		// If a retry of the same subject succeeded, walk ancestors to clear any earlier failed
-		// attempt recorded under an enclosing scope (e.g. a sibling retry subtree).
-		if !failed && !skipped && (!label.value().is_empty() || label.has_attempt()) {
-			let subject = (label.name().to_owned(), label.value().to_owned());
-			for ancestor in span.scope().skip(1) {
-				let ext = ancestor.extensions();
-				let Some(anc_data) = ext.get::<SpanData>() else {
-					continue;
-				};
-				let mut anc_failed = anc_data
-					.failed_subjects
-					.lock()
-					.unwrap_or_else(|e| e.into_inner());
-				let before = anc_failed.len();
-				anc_failed.retain(|s| s != &subject);
-				let recovered = before - anc_failed.len();
-				if recovered > 0 {
-					let mut anc_tallies = anc_data.inside.lock().unwrap_or_else(|e| e.into_inner());
-					if let Some(tally) = anc_tallies.iter_mut().find(|t| t.name == label.name()) {
-						tally.failed = tally.failed.saturating_sub(recovered);
-					}
-				}
 			}
 		}
 		if !data.opened.load(Ordering::Relaxed) {
@@ -910,11 +941,11 @@ mod tests {
 	}
 
 	#[test]
-	fn nested_failures_count_innermost_only_and_retry_clears_failure_in_summary() {
+	fn nested_failures_count_innermost_only_and_retry_clears_failure_and_skipped_in_summary() {
 		let text = capture(ColorMode::None, Some(140), || {
 			let deploy = info_span!("deploying", host = "db-1");
 			deploy.in_scope(|| info!("start"));
-			// Attempt 1: outer copying + inner transferring both fail -> only innermost counted.
+			// Attempt 1: outer copying + inner transferring fail, sibling cancelled.
 			{
 				let copy1 = info_span!(
 					parent: &deploy,
@@ -928,23 +959,66 @@ mod tests {
 					name = "glibc-2.42",
 					error = "refused"
 				);
+				let tx_sib = info_span!(
+					parent: &copy1,
+					"transferring",
+					name = "openssl.tar.gz",
+					cancelled = true
+				);
 				tx1.in_scope(|| ());
 				drop(tx1);
+				tx_sib.in_scope(|| ());
+				drop(tx_sib);
 				drop(copy1);
 			}
-			// Attempt 2: retry transferring glibc-2.42 succeeds -> recovers the failed count!
+			// Attempt 2 under the exact same parent (`deploy`) succeeds -> clears failed & skipped!
 			{
 				let copy2 = info_span!(parent: &deploy, "copying", what = "inputs");
 				let tx2 = info_span!(parent: &copy2, "transferring", name = "glibc-2.42");
+				let tx2_sib = info_span!(parent: &copy2, "transferring", name = "openssl.tar.gz");
 				tx2.in_scope(|| ());
+				tx2_sib.in_scope(|| ());
 				drop(tx2);
+				drop(tx2_sib);
 				drop(copy2);
 			}
 		});
 		let last = text.lines().last().unwrap();
 		assert!(
-			!last.contains("failed"),
-			"recovered retry should not leave failed count in closing summary:\n{text}"
+			!last.contains("failed") && !last.contains("skipped"),
+			"recovered retry should clear both failed and skipped in closing summary:\n{text}"
+		);
+	}
+
+	#[test]
+	fn success_in_sibling_job_does_not_clear_real_failure_in_summary() {
+		let text = capture(ColorMode::None, Some(140), || {
+			let fleet = info_span!("fleet", env = "prod");
+			fleet.in_scope(|| info!("start"));
+			{
+				let web = info_span!(parent: &fleet, "deploying", host = "web-1");
+				let ssl = info_span!(
+					parent: &web,
+					"building",
+					drv = "openssl-3.6.0",
+					error = "exit code 2"
+				);
+				ssl.in_scope(|| ());
+				drop(ssl);
+				drop(web);
+			}
+			{
+				let db = info_span!(parent: &fleet, "deploying", host = "db-1");
+				let ssl = info_span!(parent: &db, "building", drv = "openssl-3.6.0");
+				ssl.in_scope(|| ());
+				drop(ssl);
+				drop(db);
+			}
+		});
+		let last = text.lines().last().unwrap();
+		assert!(
+			last.contains("building 2 (1 failed)"),
+			"real failure in web-1 must remain in fleet summary even after db-1 succeeds:\n{text}"
 		);
 	}
 }
