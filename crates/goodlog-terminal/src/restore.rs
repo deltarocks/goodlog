@@ -35,7 +35,7 @@ pub(crate) fn take_resized() -> bool {
 	RESIZED.swap(false, Ordering::AcqRel)
 }
 
-pub(crate) fn prepare(terminal: RawFd, termios: libc::termios, erase: Vec<u8>) {
+pub(crate) fn prepare(terminal: RawFd, termios: libc::termios, erase: Vec<u8>, watch_winch: bool) {
 	AT_EXIT.call_once(|| {
 		// SAFETY: the function stays valid, and only does what a signal handler may do.
 		unsafe { libc::atexit(at_exit) };
@@ -47,7 +47,9 @@ pub(crate) fn prepare(terminal: RawFd, termios: libc::termios, erase: Vec<u8>) {
 		bytes: with_show(erase),
 	});
 	replace_handlers(libc::SIG_DFL, ours());
-	install_winch();
+	if watch_winch {
+		install_winch();
+	}
 }
 
 /// The caller holds the lock of the terminal, so only a signal or the exit can come between.

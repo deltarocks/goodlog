@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use goodlog_terminal::{
-	ColorMode, Key, Keyboard, Line, Live, Place, Pressed, Size, attach, repaint,
+	ColorMode, Key, Keyboard, Lent, Line, Live, Place, Pressed, Size, attach, repaint,
 	terminal_color_mode,
 };
-use tokio::sync::{Mutex as Queue, oneshot};
+use tokio::sync::{Mutex as Queue, OwnedMutexGuard, oneshot};
 
 mod view;
 
@@ -104,6 +104,32 @@ pub async fn ask(prompt: &Prompt, question: Question) -> Result<Answer, Error> {
 			let _ = answer.send(result);
 		})?;
 	answered.await.map_err(|_| Error::Cancelled)?
+}
+
+/// The whole terminal for another program. Prompts wait until it is dropped, and logs are held back.
+pub struct Lending {
+	// Dropped before `_turn` so the terminal is returned and held logs are flushed before the next
+	// queued prompt opens the keyboard.
+	lent: Lent,
+	_turn: OwnedMutexGuard<()>,
+}
+
+impl Lending {
+	/// For the stdin, stdout and stderr of the program.
+	pub fn terminal(&self) -> io::Result<std::fs::File> {
+		self.lent.terminal()
+	}
+}
+
+/// Waits for the prompts that were asked before.
+pub async fn lend() -> io::Result<Lending> {
+	let waiting = Waiting::new();
+	let turn = QUEUE.clone().lock_owned().await;
+	drop(waiting);
+	Ok(Lending {
+		lent: Lent::take()?,
+		_turn: turn,
+	})
 }
 
 fn prompt_chars(prompt: &Prompt, question: &Question) -> usize {

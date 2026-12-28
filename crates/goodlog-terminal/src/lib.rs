@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 mod keyboard;
 mod keys;
 pub mod label;
+mod lent;
 mod restore;
 pub mod style;
 pub mod text;
 
 pub use keyboard::{Keyboard, Pressed};
 pub use keys::Key;
+pub use lent::Lent;
 
 const LEFT_FOR_LOGS: usize = 3;
 /// Redraws every live line in place at least this often so lines damaged by stray external output
@@ -99,6 +101,7 @@ struct Painter {
 	last_full: Option<Instant>,
 	unfinished: Vec<u8>,
 	mid_line: bool,
+	lent: Option<Vec<u8>>,
 }
 
 static PAINTER: LazyLock<Mutex<Painter>> = LazyLock::new(|| {
@@ -235,6 +238,10 @@ impl Painter {
 	}
 
 	fn print(&mut self, buf: &[u8]) {
+		if let Some(held) = &mut self.lent {
+			held.extend_from_slice(buf);
+			return;
+		}
 		self.unfinished.extend_from_slice(buf);
 		let whole = if self.drawn.is_empty() {
 			self.unfinished.len()
@@ -272,6 +279,9 @@ impl Painter {
 	}
 
 	fn paint(&mut self, above: &[u8]) {
+		if self.lent.is_some() {
+			return;
+		}
 		let Some(terminal) = self.stderr.as_ref().or(self.keyboard.as_ref()) else {
 			return;
 		};

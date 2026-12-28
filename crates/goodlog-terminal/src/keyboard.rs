@@ -19,6 +19,22 @@ use crate::{Size, dumb, erase, painter, restore};
 const ESCAPE_MS: u8 = 50;
 const RESIZE_MS: u8 = 200;
 
+pub(crate) fn foreground() -> io::Result<File> {
+	if dumb() {
+		return Err(io::Error::other("the terminal can't show a prompt"));
+	}
+	let terminal = OpenOptions::new()
+		.read(true)
+		.write(true)
+		.custom_flags(libc::O_NOCTTY)
+		.open("/dev/tty")
+		.map_err(|e| io::Error::new(e.kind(), format!("no terminal: {e}")))?;
+	if tcgetpgrp(&terminal)? != getpgrp() {
+		return Err(io::Error::other("not in the foreground of the terminal"));
+	}
+	Ok(terminal)
+}
+
 pub(crate) fn size(terminal: &File) -> Size {
 	size_fd(terminal.as_fd())
 }
@@ -58,18 +74,7 @@ pub struct Keyboard {
 impl Keyboard {
 	/// Fails without a terminal, in the background, and while another keyboard is open.
 	pub fn open() -> io::Result<Self> {
-		if dumb() {
-			return Err(io::Error::other("the terminal can't show a prompt"));
-		}
-		let terminal = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.custom_flags(libc::O_NOCTTY)
-			.open("/dev/tty")
-			.map_err(|e| io::Error::new(e.kind(), format!("no terminal: {e}")))?;
-		if tcgetpgrp(&terminal)? != getpgrp() {
-			return Err(io::Error::other("not in the foreground of the terminal"));
-		}
+		let terminal = foreground()?;
 
 		let original = tcgetattr(&terminal)?;
 		let mut raw = original.clone();
@@ -86,7 +91,7 @@ impl Keyboard {
 		raw.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
 
 		let mut painter = painter();
-		if painter.keyboard.is_some() {
+		if painter.keyboard.is_some() || painter.lent.is_some() {
 			return Err(io::Error::other("the keyboard is in use"));
 		}
 		painter.keyboard = Some(terminal.try_clone()?);
@@ -95,6 +100,7 @@ impl Keyboard {
 			terminal.as_raw_fd(),
 			original.into(),
 			erase(&painter.drawn, cols),
+			true,
 		);
 		drop(painter);
 		let keyboard = Self {

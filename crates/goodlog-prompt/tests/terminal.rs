@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use goodlog_prompt::{Answer, Prompt, Question, ask};
+use goodlog_prompt::{Answer, Prompt, Question, ask, lend};
 use nix::libc;
 use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{Signal, kill};
@@ -68,6 +68,44 @@ async fn asks_for_resize() {
 		Ok(_) => println!("answer: another"),
 		Err(e) => println!("answer: {e}"),
 	}
+}
+
+#[tokio::test]
+#[ignore = "started by the other tests, in a terminal of its own"]
+async fn lends() {
+	std::thread::spawn(|| {
+		for line in 0..100_000 {
+			let _ = goodlog_terminal::writer().write_all(format!("log line {line}.\n").as_bytes());
+			goodlog_terminal::repaint();
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	});
+	std::thread::sleep(Duration::from_millis(100));
+	let lent = lend().await.expect("a terminal");
+	let terminal = || lent.terminal().expect("a terminal");
+	let status = Command::new("sh")
+		.args([
+			"-c",
+			"printf EDITOR-BEGIN; stty raw -echo; sleep 1; printf EDITOR-END",
+		])
+		.stdin(terminal())
+		.stdout(terminal())
+		.stderr(terminal())
+		.spawn()
+		.expect("sh");
+	let prompt = Prompt {
+		title: "Password".to_owned(),
+		..Prompt::default()
+	};
+	let asked = ask(&prompt, Question::Text { echo: false });
+	let editor = tokio::task::spawn_blocking(move || {
+		let mut status = status;
+		assert!(status.wait().expect("sh ends").success());
+		drop(lent);
+	});
+	let (answer, edited) = tokio::join!(asked, editor);
+	edited.expect("edited");
+	assert!(matches!(answer, Ok(Answer::Entered(_))));
 }
 
 struct Asked {
@@ -201,6 +239,47 @@ fn a_password_is_answered_but_never_shown() {
 	let (seen, answer) = asked.end();
 	assert!(answer.contains(&format!("answer: {SECRET}")), "{answer}");
 	assert!(!seen.contains(SECRET));
+	assert!(seen.contains("\x1b[?2004l\x1b[?25h"), "{seen:?}");
+}
+
+#[test]
+fn an_editor_has_the_terminal_alone_and_no_log_is_lost() {
+	let mut lent = Asked::start_test("lends", 80, 24);
+	lent.wait_for("Password");
+	lent.terminal.write_all(b"x\r").expect("typed");
+	let (seen, _) = lent.end();
+	let (before, rest) = seen.split_once("EDITOR-BEGIN").expect("begun");
+	let (during, after) = rest.split_once("EDITOR-END").expect("ended");
+	assert_eq!(during, "");
+	assert!(before.contains("log line 1."), "{before:?}");
+	assert!(after.contains("Password"));
+	for line in 0..150 {
+		let text = format!("log line {line}.");
+		assert_eq!(seen.matches(&text).count(), 1, "{text}");
+	}
+}
+
+#[tokio::test]
+#[ignore = "started by the other tests, in a terminal of its own"]
+async fn lends_then_killed() {
+	let lent = lend().await.expect("a terminal");
+	let mut term = lent.terminal().expect("a terminal");
+	let mut raw = tcgetattr(&term).expect("termios");
+	raw.local_flags
+		.remove(nix::sys::termios::LocalFlags::ECHO | nix::sys::termios::LocalFlags::ICANON);
+	nix::sys::termios::tcsetattr(&term, nix::sys::termios::SetArg::TCSAFLUSH, &raw).expect("raw");
+	term.write_all(b"LENT-READY").expect("ready");
+	std::thread::sleep(Duration::from_secs(60));
+	drop(lent);
+}
+
+#[test]
+fn a_killed_process_while_lent_restores_the_terminal() {
+	let mut lent = Asked::start_test("lends_then_killed", 80, 24);
+	lent.wait_for("LENT-READY");
+	let pid = Pid::from_raw(lent.child.id().cast_signed());
+	kill(pid, Signal::SIGTERM).expect("killed");
+	let (seen, _) = lent.end();
 	assert!(seen.contains("\x1b[?2004l\x1b[?25h"), "{seen:?}");
 }
 

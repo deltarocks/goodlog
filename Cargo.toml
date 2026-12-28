@@ -9,10 +9,10 @@ package.license = "MIT"
 significant_drop_in_scrutinee = "warn"
 
 [workspace.dependencies]
-goodlog-progress = { version = "0.1.0", path = "./crates/goodlog-progress" }
-goodlog-prompt = { version = "0.1.0", path = "./crates/goodlog-prompt" }
-goodlog-subscriber = { version = "0.1.0", path = "./crates/goodlog-subscriber" }
-goodlog-terminal = { version = "0.1.0", path = "./crates/goodlog-terminal" }
+goodlog-progress = { version = "0.1.1", path = "./crates/goodlog-progress" }
+goodlog-prompt = { version = "0.1.1", path = "./crates/goodlog-prompt" }
+goodlog-subscriber = { version = "0.1.1", path = "./crates/goodlog-subscriber" }
+goodlog-terminal = { version = "0.1.1", path = "./crates/goodlog-terminal" }
 opentelemetry-exporter-env = { version = "0.1.0", path = "./crates/opentelemetry-exporter-env" }
 
 anyhow = "1.0"
