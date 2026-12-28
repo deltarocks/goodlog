@@ -820,25 +820,30 @@ fn bar_line(
 		line.push_styled(p.field_val, v);
 	}
 
-	let pad_to_right = cols.saturating_sub(line.width() + right_w);
-	if pad_to_right > 0 {
-		line.push(&" ".repeat(pad_to_right));
-	}
-
-	if let Some(ref b) = badge_shown {
-		line.push_styled(p.subtle, b);
-		line.push("  ");
-	}
-
-	if extent.width() > 0 {
-		line.append(&extent);
-		if time_w > 0 {
-			line.push(" ");
+	let has_visible_right = badge_shown.is_some() || extent.width() > 0 || !no_clock;
+	if has_visible_right {
+		let pad_to_right = cols.saturating_sub(line.width() + right_w);
+		if pad_to_right > 0 {
+			line.push(&" ".repeat(pad_to_right));
 		}
-	}
 
-	if time_w > 0 {
-		line.push_styled(age_style, &elapsed_str);
+		if let Some(ref b) = badge_shown {
+			line.push_styled(p.subtle, b);
+			if extent.width() > 0 || !no_clock {
+				line.push("  ");
+			}
+		}
+
+		if extent.width() > 0 {
+			line.append(&extent);
+			if !no_clock && time_w > 0 {
+				line.push(" ");
+			}
+		}
+
+		if !no_clock && time_w > 0 {
+			line.push_styled(age_style, &elapsed_str);
+		}
 	}
 	line
 }

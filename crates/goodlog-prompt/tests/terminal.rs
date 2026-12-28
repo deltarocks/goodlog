@@ -38,6 +38,38 @@ async fn asks() {
 	}
 }
 
+#[tokio::test]
+#[ignore = "started by the other tests, in a terminal of its own"]
+async fn asks_for_resize() {
+	let prompt = Prompt {
+		source: vec![
+			"ssh host: web-1".to_owned(),
+			"polkit agent".to_owned(),
+			"polkit daemon".to_owned(),
+		],
+		title: "Password".to_owned(),
+		message: "Authentication is required to start transient unit 'remowt-fleet.service'."
+			.to_owned(),
+		details: vec![
+			(
+				"Action".to_owned(),
+				"org.freedesktop.systemd1.manage-units".to_owned(),
+			),
+			(
+				"Subject".to_owned(),
+				"command: run0 --background= --unit=remowt-fleet.service --privileged".to_owned(),
+			),
+			("Identity".to_owned(), "user: op 1000".to_owned()),
+		],
+	};
+	let _ = goodlog_terminal::writer().write_all(b"deploying web-1\n");
+	match ask(&prompt, Question::Text { echo: false }).await {
+		Ok(Answer::Entered(text)) => println!("answer: {text}"),
+		Ok(_) => println!("answer: another"),
+		Err(e) => println!("answer: {e}"),
+	}
+}
+
 struct Asked {
 	child: Child,
 	terminal: File,
@@ -45,13 +77,18 @@ struct Asked {
 	seen: String,
 	before: libc::termios,
 	keep_open: OwnedFd,
+	expected_rows: u16,
 }
 
 impl Asked {
 	fn start() -> Self {
+		Self::start_test("asks", 80, 24)
+	}
+
+	fn start_test(test_name: &str, cols: u16, rows: u16) -> Self {
 		let size = Winsize {
-			ws_row: 24,
-			ws_col: 80,
+			ws_row: rows,
+			ws_col: cols,
 			ws_xpixel: 0,
 			ws_ypixel: 0,
 		};
@@ -59,7 +96,7 @@ impl Asked {
 		let before = tcgetattr(&pty.slave).expect("termios").into();
 		let mut command = Command::new(std::env::current_exe().expect("test binary"));
 		command
-			.args(["--exact", "asks", "--ignored", "--nocapture"])
+			.args(["--exact", test_name, "--ignored", "--nocapture"])
 			.env("TERM", "xterm")
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
@@ -93,7 +130,26 @@ impl Asked {
 			seen: String::new(),
 			before,
 			keep_open: pty.slave,
+			expected_rows: rows,
 		}
+	}
+
+	fn resize(&mut self, cols: u16, rows: u16) {
+		let size = Winsize {
+			ws_row: rows,
+			ws_col: cols,
+			ws_xpixel: 0,
+			ws_ypixel: 0,
+		};
+		// SAFETY: TIOCSWINSZ takes a pointer to a valid Winsize.
+		let rc = unsafe { libc::ioctl(self.terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+		assert_eq!(
+			rc,
+			0,
+			"TIOCSWINSZ failed: {}",
+			std::io::Error::last_os_error()
+		);
+		self.expected_rows = rows;
 	}
 
 	fn wait_for(&mut self, text: &str) {
@@ -102,6 +158,13 @@ impl Asked {
 			let more = more.unwrap_or_else(|e| panic!("no {text:?} in {:?}: {e}", self.seen));
 			self.seen.push_str(&String::from_utf8_lossy(&more));
 		}
+	}
+
+	fn drain(&mut self, idle: Duration) -> String {
+		while let Ok(more) = self.shown.recv_timeout(idle) {
+			self.seen.push_str(&String::from_utf8_lossy(&more));
+		}
+		std::mem::take(&mut self.seen)
 	}
 
 	fn end(mut self) -> (String, String) {
@@ -118,7 +181,7 @@ impl Asked {
 			libc::ioctl(self.terminal.as_raw_fd(), libc::TIOCGWINSZ, &mut size);
 			size.ws_row
 		};
-		assert_eq!(rows, 24);
+		assert_eq!(rows, self.expected_rows);
 		let mut answer = String::new();
 		let mut stdout = self.child.stdout.take().expect("piped");
 		stdout.read_to_string(&mut answer).expect("stdout");
@@ -149,5 +212,336 @@ fn a_killed_process_restores_the_terminal() {
 	kill(pid, Signal::SIGTERM).expect("killed");
 	let (seen, answer) = asked.end();
 	assert!(!answer.contains("answer"), "{answer}");
+	assert!(seen.contains("\x1b[?2004l\x1b[?25h"), "{seen:?}");
+}
+
+/// Minimal reflowing terminal grid (modelling foot / alacritty line wrapping on shrink and
+/// scrollback pull-back on widen/grow) used to verify mid-prompt resizes leave no duplicate box.
+struct ReflowScreen {
+	cols: usize,
+	rows: usize,
+	/// Logical lines: (chars, hard_ended). Scrollback lives before the bottom `rows` physical rows.
+	scrollback: Vec<Vec<char>>,
+	grid: Vec<Vec<char>>,
+	/// Row wrapped flags (true if this row continues onto the next row).
+	scrollback_wrapped: Vec<bool>,
+	wrapped: Vec<bool>,
+	row: usize,
+	col: usize,
+	pending_wrap: bool,
+}
+
+impl ReflowScreen {
+	fn new(cols: usize, rows: usize) -> Self {
+		Self {
+			cols,
+			rows,
+			scrollback: Vec::new(),
+			grid: vec![vec![' '; cols]; rows],
+			scrollback_wrapped: Vec::new(),
+			wrapped: vec![false; rows],
+			row: 0,
+			col: 0,
+			pending_wrap: false,
+		}
+	}
+
+	fn scroll_up(&mut self) {
+		let top = self.grid.remove(0);
+		let top_w = self.wrapped.remove(0);
+		self.scrollback.push(top);
+		self.scrollback_wrapped.push(top_w);
+		self.grid.push(vec![' '; self.cols]);
+		self.wrapped.push(false);
+	}
+
+	fn newline(&mut self) {
+		self.pending_wrap = false;
+		if self.row + 1 >= self.rows {
+			self.scroll_up();
+		} else {
+			self.row += 1;
+		}
+	}
+
+	fn put_char(&mut self, ch: char) {
+		if self.pending_wrap {
+			self.wrapped[self.row] = true;
+			self.col = 0;
+			self.newline();
+		}
+		if self.col < self.cols {
+			self.grid[self.row][self.col] = ch;
+		}
+		if self.col + 1 >= self.cols {
+			self.pending_wrap = true;
+		} else {
+			self.col += 1;
+		}
+	}
+
+	fn feed(&mut self, text: &str) {
+		let mut chars = text.chars().peekable();
+		while let Some(ch) = chars.next() {
+			match ch {
+				'\r' => {
+					self.col = 0;
+					self.pending_wrap = false;
+				}
+				'\n' => self.newline(),
+				'\x1b' => {
+					if chars.peek() == Some(&'[') {
+						chars.next();
+						let mut params = String::new();
+						let mut cmd = '\0';
+						for c in chars.by_ref() {
+							if ('@'..='~').contains(&c) {
+								cmd = c;
+								break;
+							}
+							params.push(c);
+						}
+						let n = params.parse::<usize>().ok();
+						match cmd {
+							'A' => {
+								self.pending_wrap = false;
+								self.row = self.row.saturating_sub(n.unwrap_or(1).max(1));
+							}
+							'C' => {
+								self.pending_wrap = false;
+								self.col = (self.col + n.unwrap_or(1).max(1))
+									.min(self.cols.saturating_sub(1));
+							}
+							'H' => {
+								self.pending_wrap = false;
+								self.row = 0;
+								self.col = 0;
+							}
+							'J' => match n.unwrap_or(0) {
+								0 => {
+									for c in self.col..self.cols {
+										self.grid[self.row][c] = ' ';
+									}
+									self.wrapped[self.row] = false;
+									for r in (self.row + 1)..self.rows {
+										self.grid[r].fill(' ');
+										self.wrapped[r] = false;
+									}
+								}
+								2 => {
+									for r in 0..self.rows {
+										self.grid[r].fill(' ');
+										self.wrapped[r] = false;
+									}
+								}
+								_ => {}
+							},
+							'K' => {
+								for c in self.col..self.cols {
+									self.grid[self.row][c] = ' ';
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+				c if !c.is_control() => self.put_char(c),
+				_ => {}
+			}
+		}
+	}
+
+	fn resize(&mut self, new_cols: usize, new_rows: usize) {
+		// Reconstruct logical lines up through the cursor row, tracking cursor offset.
+		let mut all_rows: Vec<(Vec<char>, bool)> = self
+			.scrollback
+			.drain(..)
+			.zip(self.scrollback_wrapped.drain(..))
+			.collect();
+		let cursor_abs_row = all_rows.len() + self.row;
+		let cursor_col = if self.pending_wrap {
+			self.cols
+		} else {
+			self.col
+		};
+		let used_grid = (0..self.rows)
+			.rev()
+			.find(|&r| r <= self.row || self.grid[r].iter().any(|&c| c != ' '))
+			.map_or(0, |r| r + 1);
+		for r in 0..used_grid {
+			all_rows.push((self.grid[r].clone(), self.wrapped[r]));
+		}
+
+		// Join soft-wrapped physical rows into logical lines and re-wrap at `new_cols`.
+		let mut new_phys: Vec<(Vec<char>, bool)> = Vec::new();
+		let mut new_cursor = (0usize, 0usize);
+		let mut i = 0;
+		while i < all_rows.len() {
+			let mut logical: Vec<char> = Vec::new();
+			let mut cursor_offset: Option<usize> = None;
+			loop {
+				let (ref row_chars, is_wrapped) = all_rows[i];
+				if i == cursor_abs_row {
+					cursor_offset = Some(logical.len() + cursor_col);
+				}
+				if is_wrapped {
+					logical.extend_from_slice(row_chars);
+				} else {
+					let end = row_chars
+						.iter()
+						.rposition(|&c| c != ' ')
+						.map_or(0, |p| p + 1);
+					logical.extend_from_slice(&row_chars[..end]);
+				}
+				i += 1;
+				if !is_wrapped || i >= all_rows.len() {
+					break;
+				}
+			}
+			let chunks = logical.len().div_ceil(new_cols).max(1);
+			for c in 0..chunks {
+				let start = c * new_cols;
+				let end = ((c + 1) * new_cols).min(logical.len());
+				let mut row_chars = vec![' '; new_cols];
+				row_chars[..(end - start)].copy_from_slice(&logical[start..end]);
+				let wrapped = c + 1 < chunks;
+				if let Some(off) = cursor_offset
+					&& off >= start && (off < start + new_cols || c + 1 == chunks)
+				{
+					new_cursor = (
+						new_phys.len(),
+						(off - start).min(new_cols.saturating_sub(1)),
+					);
+				}
+				new_phys.push((row_chars, wrapped));
+			}
+		}
+
+		// Keep the bottom `new_rows` on the visible viewport (pulling from scrollback if grown).
+		let visible_start = new_phys.len().saturating_sub(new_rows);
+		for (row_chars, w) in new_phys.drain(..visible_start) {
+			self.scrollback.push(row_chars);
+			self.scrollback_wrapped.push(w);
+		}
+		self.grid = Vec::with_capacity(new_rows);
+		self.wrapped = Vec::with_capacity(new_rows);
+		for (row_chars, w) in new_phys {
+			self.grid.push(row_chars);
+			self.wrapped.push(w);
+		}
+		while self.grid.len() < new_rows {
+			self.grid.push(vec![' '; new_cols]);
+			self.wrapped.push(false);
+		}
+		self.cols = new_cols;
+		self.rows = new_rows;
+		self.row = new_cursor.0.saturating_sub(visible_start).min(new_rows - 1);
+		self.col = new_cursor.1.min(new_cols - 1);
+		self.pending_wrap = false;
+	}
+
+	fn visible_text(&self) -> String {
+		self.grid
+			.iter()
+			.map(|r| r.iter().collect::<String>().trim_end().to_owned())
+			.collect::<Vec<_>>()
+			.join("\n")
+	}
+}
+
+#[test]
+fn resizing_mid_prompt_clears_old_box_and_redraws() {
+	let mut asked = Asked::start_test("asks_for_resize", 80, 24);
+	asked.wait_for("Confirm");
+	let mut screen = ReflowScreen::new(80, 24);
+	let chunk = asked.drain(Duration::from_millis(150));
+	screen.feed(&chunk);
+	let outer_tops = |text: &str| text.lines().filter(|l| l.starts_with('╭')).count();
+	let outer_bottoms = |text: &str| text.lines().filter(|l| l.starts_with('╰')).count();
+
+	let initial = screen.visible_text();
+	assert_eq!(
+		initial.matches("Password").count(),
+		1,
+		"initial:\n{initial}"
+	);
+	assert_eq!(outer_tops(&initial), 1, "initial:\n{initial}");
+	assert_eq!(outer_bottoms(&initial), 1, "initial:\n{initial}");
+
+	// Shrink narrower so the 80-col box rewraps and overflows the 24-row viewport into scrollback.
+	screen.resize(44, 24);
+	asked.resize(44, 24);
+	asked.wait_for("Password");
+	let chunk = asked.drain(Duration::from_millis(250));
+	screen.feed(&chunk);
+	let narrowed = screen.visible_text();
+	assert_eq!(
+		narrowed.matches("Password").count(),
+		1,
+		"narrowed:\n{narrowed}"
+	);
+	assert_eq!(
+		narrowed.matches("ssh host: web-1").count(),
+		1,
+		"duplicate header after narrow:\n{narrowed}"
+	);
+	assert!(
+		outer_tops(&narrowed) <= 1,
+		"duplicate top border after narrow:\n{narrowed}"
+	);
+
+	// Shrink vertically as well.
+	screen.resize(44, 16);
+	asked.resize(44, 16);
+	asked.wait_for("Password");
+	let chunk = asked.drain(Duration::from_millis(250));
+	screen.feed(&chunk);
+	let shorter = screen.visible_text();
+	assert_eq!(
+		shorter.matches("Password").count(),
+		1,
+		"shorter:\n{shorter}"
+	);
+	assert!(
+		outer_tops(&shorter) <= 1,
+		"duplicate top border after shrink:\n{shorter}"
+	);
+
+	// Widen and grow back to 80x24: ReflowScreen pulls old overflowed lines from scrollback onto
+	// the viewport just like foot/alacritty; goodlog must clear them so only one box is shown.
+	screen.resize(80, 24);
+	asked.resize(80, 24);
+	asked.wait_for("Confirm");
+	let chunk = asked.drain(Duration::from_millis(250));
+	screen.feed(&chunk);
+	let widened = screen.visible_text();
+	assert_eq!(
+		widened.matches("Password").count(),
+		1,
+		"widened:\n{widened}"
+	);
+	assert_eq!(
+		widened.matches("ssh host: web-1").count(),
+		1,
+		"duplicate header after widen:\n{widened}"
+	);
+	assert_eq!(
+		outer_tops(&widened),
+		1,
+		"duplicate top border after widen:\n{widened}"
+	);
+	assert_eq!(
+		outer_bottoms(&widened),
+		1,
+		"duplicate bottom border after widen:\n{widened}"
+	);
+
+	// Typing and confirming the password still works cleanly after all resizes.
+	write!(asked.terminal, "{SECRET}").expect("typed");
+	asked.wait_for(&"•".repeat(SECRET.len()));
+	asked.terminal.write_all(b"\r").expect("typed");
+	let (seen, answer) = asked.end();
+	assert!(answer.contains(&format!("answer: {SECRET}")), "{answer}");
+	assert!(!seen.contains(SECRET));
 	assert!(seen.contains("\x1b[?2004l\x1b[?25h"), "{seen:?}");
 }

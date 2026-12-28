@@ -4,6 +4,27 @@ pub fn width(text: &str) -> usize {
 	text.width()
 }
 
+/// How many terminal rows plain (un-styled) text occupies after wrapping at `cols`,
+/// accounting for wide characters that wrap before the right margin.
+pub(crate) fn wrapped_rows(plain: &str, cols: usize) -> usize {
+	let cols = cols.max(1);
+	let mut rows = 1usize;
+	let mut col = 0usize;
+	for ch in plain.chars() {
+		let w = ch.width().unwrap_or(0);
+		if w == 0 {
+			continue;
+		}
+		if col + w > cols {
+			rows += 1;
+			col = w.min(cols);
+		} else {
+			col += w;
+		}
+	}
+	rows
+}
+
 /// The longest start of the text that fits.
 pub fn head(text: &str, width: usize) -> &str {
 	let mut used = 0;

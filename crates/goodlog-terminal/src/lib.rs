@@ -94,7 +94,8 @@ struct Painter {
 	progress: Option<Arc<dyn Live>>,
 	prompt: Option<Arc<dyn Live>>,
 	drawn: Vec<Line>,
-	drawn_cols: usize,
+	drawn_size: Option<Size>,
+	resize_overflowed: bool,
 	last_full: Option<Instant>,
 	unfinished: Vec<u8>,
 	mid_line: bool,
@@ -274,25 +275,58 @@ impl Painter {
 		let Some(terminal) = self.stderr.as_ref().or(self.keyboard.as_ref()) else {
 			return;
 		};
+		let mut size = keyboard::size(terminal);
+		let mut sigwinch = restore::take_resized();
+		let mut pending_above = above;
+		for _ in 0..4 {
+			if !self.paint_at(pending_above, size, sigwinch) {
+				return;
+			}
+			pending_above = &[];
+			let Some(terminal) = self.stderr.as_ref().or(self.keyboard.as_ref()) else {
+				return;
+			};
+			let after_size = keyboard::size(terminal);
+			let after_winch = restore::take_resized();
+			if after_size == size && !after_winch {
+				return;
+			}
+			// A resize arrived while our write was in flight, so the frame we just wrote may have
+			// wrapped or scrolled unexpectedly; clear the viewport on the immediate retry.
+			self.resize_overflowed = true;
+			size = after_size;
+			sigwinch = true;
+		}
+	}
+
+	fn paint_at(&mut self, above: &[u8], size: Size, sigwinch: bool) -> bool {
+		let Some(terminal) = self.stderr.as_ref().or(self.keyboard.as_ref()) else {
+			return false;
+		};
 		if self.keyboard.is_some() && !restore::pending() {
 			let mut terminal = terminal;
 			let _ = terminal.write_all(above);
-			return;
+			return false;
 		}
-		let size = keyboard::size(terminal);
 		let mut lines = self.compose(size);
 		let now = Instant::now();
+		let size_changed = self.drawn_size.is_some_and(|prev| prev != size);
+		let resized = !self.drawn.is_empty() && (sigwinch || size_changed);
 		let full_due = !lines.is_empty()
 			&& self
 				.last_full
 				.is_some_and(|at| now.saturating_duration_since(at) >= FULL_REDRAW);
-		if above.is_empty() && !full_due && lines == self.drawn {
-			return;
+		if above.is_empty() && !full_due && !resized && lines == self.drawn {
+			if !self.drawn.is_empty() {
+				self.drawn_size = Some(size);
+			}
+			return false;
 		}
 
 		let mut out = b"\x1b[?2026h".to_vec();
-		if let Some(above_rows) = rows(above, size.cols)
-			&& size.cols == self.drawn_cols
+		if !resized
+			&& self.drawn_size == Some(size)
+			&& let Some(above_rows) = rows(above, size.cols)
 			&& !self.drawn.is_empty()
 			&& !lines.is_empty()
 		{
@@ -315,11 +349,31 @@ impl Painter {
 			if self.keyboard.is_some() {
 				restore::erase_with(erase(&self.drawn, size.cols));
 			}
-			return;
+			return true;
 		}
-		self.drawn_cols = size.cols;
+
+		let wrapped_rows = erase_rows(&self.drawn, size.cols);
+		let overflowed_now = !self.drawn.is_empty()
+			&& (wrapped_rows >= size.rows
+				|| self.drawn.len() >= size.rows
+				|| (sigwinch && !size_changed));
+		if resized && (overflowed_now || self.resize_overflowed) {
+			// When a resize pushed part of the old live block into scrollback (or a subsequent
+			// widen/grow pulls those lines back onto the visible viewport), moving up by
+			// `erase_rows` cannot reach them. Clear the visible display (keeping scrollback)
+			// so no copy of the old box remains above the redrawn one.
+			out.extend_from_slice(b"\x1b[H\x1b[2J");
+			self.resize_overflowed = true;
+			self.mid_line = false;
+		} else {
+			out.extend(erase(&self.drawn, size.cols));
+		}
+
+		self.drawn_size = (!lines.is_empty()).then_some(size);
+		if lines.is_empty() {
+			self.resize_overflowed = false;
+		}
 		self.last_full = (!lines.is_empty()).then_some(now);
-		out.extend(erase(&self.drawn, size.cols));
 		out.extend_from_slice(above);
 		if let Some(last) = above.last() {
 			self.mid_line = *last != b'\n';
@@ -346,6 +400,7 @@ impl Painter {
 		if self.keyboard.is_some() {
 			restore::erase_with(erase(&self.drawn, size.cols));
 		}
+		true
 	}
 }
 
@@ -411,13 +466,32 @@ fn overwrite(
 	out.into_bytes()
 }
 
+/// Width of a line excluding trailing unstyled spaces, which reflowing terminals drop on resize.
+fn trimmed_width(line: &Line) -> usize {
+	let trailing = line.styled.len() - line.styled.trim_end_matches(' ').len();
+	line.width.saturating_sub(trailing)
+}
+
+fn erase_rows(drawn: &[Line], cols: usize) -> usize {
+	let cols = cols.max(1);
+	drawn
+		.iter()
+		.map(|line| {
+			let trimmed = trimmed_width(line);
+			if trimmed <= cols {
+				return 1;
+			}
+			let trim_bytes = line.styled.len() - line.styled.trim_end_matches(' ').len();
+			let plain = text::plain(&line.styled);
+			let plain = &plain[..plain.len().saturating_sub(trim_bytes)];
+			text::wrapped_rows(plain, cols)
+		})
+		.sum()
+}
+
 /// A terminal that got narrower has wrapped the lines that were drawn.
 pub(crate) fn erase(drawn: &[Line], cols: usize) -> Vec<u8> {
-	let rows: usize = drawn
-		.iter()
-		.map(|line| line.width.div_ceil(cols.max(1)).max(1))
-		.sum();
-	match rows {
+	match erase_rows(drawn, cols) {
 		0 => Vec::new(),
 		1 => b"\r\x1b[J".to_vec(),
 		rows => format!("\r\x1b[{}A\x1b[J", rows - 1).into_bytes(),
@@ -535,5 +609,100 @@ mod tests {
 		line.push(&"x".repeat(100));
 		assert_eq!(erase(&[line.clone()], 100), b"\r\x1b[J");
 		assert_eq!(erase(&[line.clone(), line], 60), b"\r\x1b[3A\x1b[J");
+	}
+
+	#[test]
+	fn erase_ignores_trailing_unstyled_spaces_and_handles_wide_chars() {
+		// Trailing unstyled spaces are dropped by reflowing terminals (foot/alacritty) on resize.
+		let mut padded = Line::default();
+		padded.push("abc");
+		padded.push(&" ".repeat(77));
+		assert_eq!(padded.width(), 80);
+		assert_eq!(erase(&[padded], 40), b"\r\x1b[J");
+
+		// A styled cursor cell at the end still occupies a column.
+		let mut with_cursor = Line::default();
+		with_cursor.push(&"a".repeat(40));
+		with_cursor.push_styled("7", " ");
+		assert_eq!(erase(&[with_cursor], 40), b"\r\x1b[1A\x1b[J");
+
+		// A 2-cell wide character at column 4 of a 5-col terminal wraps to row 2.
+		let mut wide = Line::default();
+		wide.push("aaaa中");
+		assert_eq!(erase(&[wide], 5), b"\r\x1b[1A\x1b[J");
+	}
+
+	#[test]
+	fn resize_clears_old_box_on_narrow_rewrap_height_change_and_overflow_recovery() {
+		struct BoxRows(usize);
+		impl Live for BoxRows {
+			fn lines(&self, size: Size) -> Vec<Line> {
+				let w = size.cols.min(80);
+				(0..self.0.min(size.rows))
+					.map(|row| {
+						let mut line = Line::default();
+						let prefix = format!("r{row:02} ");
+						line.push(&prefix);
+						line.push(&"x".repeat(w.saturating_sub(prefix.len())));
+						line
+					})
+					.collect()
+			}
+		}
+
+		let (mut shown, terminal) = std::os::unix::net::UnixStream::pair().expect("pair");
+		shown.set_nonblocking(true).expect("nonblocking");
+		let mut painter = Painter {
+			stderr: Some(std::fs::File::from(std::os::fd::OwnedFd::from(terminal))),
+			prompt: Some(Arc::new(BoxRows(14))),
+			..Painter::default()
+		};
+		let read_new = |stream: &mut std::os::unix::net::UnixStream| {
+			let mut buf = Vec::new();
+			let _ = stream.read_to_end(&mut buf);
+			String::from_utf8(buf).expect("utf8")
+		};
+
+		// 1. Initial draw at 80x40 (14 lines of width 80).
+		painter.paint_at(&[], Size { cols: 80, rows: 40 }, false);
+		let initial = read_new(&mut shown);
+		assert!(!initial.contains("\x1b[2J"));
+
+		// 2. Narrow to 50x40 (14 * 2 = 28 wrapped rows < 40): erases all 28 wrapped rows.
+		painter.paint_at(&[], Size { cols: 50, rows: 40 }, true);
+		let narrowed = read_new(&mut shown);
+		assert!(
+			narrowed.contains("\r\x1b[27A\x1b[J"),
+			"expected 28-row erase on narrow rewrap, got: {narrowed:?}"
+		);
+
+		// 3. Height-only change 50x40 -> 50x30: skips overwrite and erases cleanly.
+		painter.paint_at(&[], Size { cols: 50, rows: 30 }, true);
+		let shorter = read_new(&mut shown);
+		assert!(
+			shorter.contains("\r\x1b[13A\x1b[J"),
+			"expected full erase on height change, got: {shorter:?}"
+		);
+
+		// 4. Narrow to 24x20 where 14 lines of width 50 wrap to 42 rows >= 20: clears viewport.
+		painter.paint_at(&[], Size { cols: 24, rows: 20 }, true);
+		let overflowed = read_new(&mut shown);
+		assert!(
+			overflowed.contains("\x1b[H\x1b[2J"),
+			"expected viewport clear on overflow, got: {overflowed:?}"
+		);
+
+		// 5. Widen back to 80x40: still clears viewport to wipe any lines pulled from scrollback.
+		painter.paint_at(&[], Size { cols: 80, rows: 40 }, true);
+		let widened = read_new(&mut shown);
+		assert!(
+			widened.contains("\x1b[H\x1b[2J"),
+			"expected viewport clear on widen after overflow, got: {widened:?}"
+		);
+
+		// 6. Clearing the live prompt resets resize_overflowed.
+		painter.prompt = None;
+		painter.paint_at(&[], Size { cols: 80, rows: 40 }, false);
+		assert!(!painter.resize_overflowed);
 	}
 }

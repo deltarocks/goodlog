@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
 use std::ptr;
 use std::sync::Once;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use nix::libc;
 
@@ -25,9 +25,14 @@ struct Undo {
 
 static ACTIVE: AtomicPtr<Undo> = AtomicPtr::new(ptr::null_mut());
 static AT_EXIT: Once = Once::new();
+static RESIZED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn pending() -> bool {
 	!ACTIVE.load(Ordering::Acquire).is_null()
+}
+
+pub(crate) fn take_resized() -> bool {
+	RESIZED.swap(false, Ordering::AcqRel)
 }
 
 pub(crate) fn prepare(terminal: RawFd, termios: libc::termios, erase: Vec<u8>) {
@@ -35,12 +40,14 @@ pub(crate) fn prepare(terminal: RawFd, termios: libc::termios, erase: Vec<u8>) {
 		// SAFETY: the function stays valid, and only does what a signal handler may do.
 		unsafe { libc::atexit(at_exit) };
 	});
+	RESIZED.store(false, Ordering::Release);
 	replace(Undo {
 		terminal,
 		termios,
 		bytes: with_show(erase),
 	});
 	replace_handlers(libc::SIG_DFL, ours());
+	install_winch();
 }
 
 /// The caller holds the lock of the terminal, so only a signal or the exit can come between.
@@ -61,6 +68,8 @@ pub(crate) fn now() {
 		// SAFETY: as above.
 		drop(unsafe { Box::from_raw(active) });
 	}
+	restore_winch();
+	RESIZED.store(false, Ordering::Release);
 	replace_handlers(ours(), libc::SIG_DFL);
 }
 
@@ -117,6 +126,37 @@ fn handler_of(signal: libc::c_int) -> io::Result<libc::sighandler_t> {
 
 fn ours() -> libc::sighandler_t {
 	on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t
+}
+
+extern "C" fn on_winch(_: libc::c_int) {
+	RESIZED.store(true, Ordering::Release);
+}
+
+fn winch_handler() -> libc::sighandler_t {
+	on_winch as extern "C" fn(libc::c_int) as libc::sighandler_t
+}
+
+fn install_winch() {
+	if handler_of(libc::SIGWINCH).is_ok_and(|now| now == libc::SIG_DFL) {
+		// Install without SA_RESTART so Keyboard::wait()'s poll wakes immediately on resize.
+		// SAFETY: sigaction with an async-signal-safe handler and zeroed mask/flags.
+		unsafe {
+			let mut sa: libc::sigaction = MaybeUninit::zeroed().assume_init();
+			sa.sa_sigaction = winch_handler();
+			libc::sigemptyset(&raw mut sa.sa_mask);
+			sa.sa_flags = 0;
+			libc::sigaction(libc::SIGWINCH, &raw const sa, ptr::null_mut());
+		}
+	}
+}
+
+fn restore_winch() {
+	if handler_of(libc::SIGWINCH).is_ok_and(|now| now == winch_handler()) {
+		// SAFETY: restores the default SIGWINCH disposition.
+		unsafe {
+			libc::signal(libc::SIGWINCH, libc::SIG_DFL);
+		}
+	}
 }
 
 fn replace_handlers(from: libc::sighandler_t, to: libc::sighandler_t) {

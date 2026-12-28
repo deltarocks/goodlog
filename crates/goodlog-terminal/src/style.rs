@@ -154,7 +154,10 @@ impl Palette {
 		selected_bar: "1;33",
 		selected_row: "1;7",
 		selected_check: "1;33",
-		btn_primary: "1;43;30",
+		// Omit bold (`1;`) with black fg (`30`) on yellow bg (`43`): BoldIsBright terminals
+		// (xterm, Linux virtual console) turn `1;30` into pale gray (`90`), making "Confirm"
+		// nearly unreadable against yellow. Plain `43;30` stays crisp black-on-yellow everywhere.
+		btn_primary: "43;30",
 		btn_primary_key: "43;30",
 		btn_error: "1;41;37",
 		btn_error_key: "41;37",
@@ -199,4 +202,20 @@ impl Palette {
 		placeholder: "",
 		cursor: "",
 	};
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Palette;
+
+	#[test]
+	fn ansi16_primary_button_avoids_bold_black_on_yellow() {
+		let sgr: Vec<&str> = Palette::ANSI_16.btn_primary.split(';').collect();
+		assert!(sgr.contains(&"43") && sgr.contains(&"30"));
+		assert!(
+			!sgr.contains(&"1"),
+			"ANSI_16 btn_primary must not combine bold (1) with black fg (30): {}",
+			Palette::ANSI_16.btn_primary
+		);
+	}
 }

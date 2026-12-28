@@ -130,9 +130,11 @@ impl Keyboard {
 			return Ok(Pressed::Keys(self.keys.timed_out().into_iter().collect()));
 		}
 		let mut buf = [0; 1024];
-		match self.terminal.read(&mut buf)? {
-			0 => Err(io::ErrorKind::UnexpectedEof.into()),
-			read => Ok(Pressed::Keys(self.keys.feed(&buf[..read]))),
+		match self.terminal.read(&mut buf) {
+			Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+			Ok(read) => Ok(Pressed::Keys(self.keys.feed(&buf[..read]))),
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Pressed::Keys(Vec::new())),
+			Err(e) => Err(e),
 		}
 	}
 
