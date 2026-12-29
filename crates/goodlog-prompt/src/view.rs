@@ -1,6 +1,7 @@
 use goodlog_terminal::style::Palette;
 use goodlog_terminal::text::{ellipsis, tail, width, wrap};
 use goodlog_terminal::{ColorMode, Line, Size};
+use unicode_box_drawing::bc;
 
 use crate::{Form, Question, clean};
 
@@ -8,6 +9,16 @@ const MAX_WIDTH: usize = 88;
 const MIN_WIDTH: usize = 20;
 const MAX_LABEL: usize = 18;
 const MIN_DETAIL_WINDOW: usize = 3;
+
+const HORIZONTAL: char = bc!(rl).char();
+const VERTICAL: char = bc!(tb).char();
+const TOP_LEFT: char = bc!(rb).char_round();
+const TOP_RIGHT: char = bc!(bl).char_round();
+const BOTTOM_LEFT: char = bc!(tr).char_round();
+const BOTTOM_RIGHT: char = bc!(tl).char_round();
+const TEE_LEFT: char = bc!(trb).char();
+const TEE_RIGHT: char = bc!(tbl).char();
+const MARK: char = bc!(ttbb).char();
 
 struct Fit {
 	framed: bool,
@@ -135,10 +146,14 @@ pub(crate) fn too_small(form: &Form, size: Size, mode: ColorMode) -> Vec<Line> {
 	vec![line]
 }
 
+fn horizontal(width: usize) -> String {
+	std::iter::repeat_n(HORIZONTAL, width).collect()
+}
+
 /// Builds a horizontal rule with an optional centered/left-aligned status label, exact width `w`.
 fn labelled_rule(
-	left: &str,
-	right: &str,
+	left: char,
+	right: char,
 	label: Option<&str>,
 	w: usize,
 	border_style: &str,
@@ -150,18 +165,12 @@ fn labelled_rule(
 		Some(text) if inner >= 6 => {
 			let trimmed = ellipsis(text, inner.saturating_sub(4));
 			let tail_len = inner.saturating_sub(width(&trimmed) + 3);
-			line.push_styled(border_style, &format!("{left}\u{2500} "));
+			line.push_styled(border_style, &format!("{left}{HORIZONTAL} "));
 			line.push_styled(label_style, &trimmed);
-			line.push_styled(
-				border_style,
-				&format!(" {}{right}", "\u{2500}".repeat(tail_len)),
-			);
+			line.push_styled(border_style, &format!(" {}{right}", horizontal(tail_len)));
 		}
 		_ => {
-			line.push_styled(
-				border_style,
-				&format!("{left}{}{right}", "\u{2500}".repeat(inner)),
-			);
+			line.push_styled(border_style, &format!("{left}{}{right}", horizontal(inner)));
 		}
 	}
 	line
@@ -187,7 +196,7 @@ fn lines(
 	let push_row = |out: &mut Vec<Line>, content: Line| {
 		if framed {
 			let mut line = Line::default();
-			line.push_styled(p.border, "\u{2502}");
+			line.push_styled(p.border, &VERTICAL.to_string());
 			line.push(" ");
 			let pad = inner.saturating_sub(content.width());
 			line.append(&content);
@@ -195,7 +204,7 @@ fn lines(
 				line.push(&" ".repeat(pad));
 			}
 			line.push(" ");
-			line.push_styled(p.border, "\u{2502}");
+			line.push_styled(p.border, &VERTICAL.to_string());
 			out.push(line);
 		} else {
 			let mut line = Line::default();
@@ -216,7 +225,7 @@ fn lines(
 			let mut line = Line::default();
 			line.push_styled(
 				p.border,
-				&format!("\u{251c}{}\u{2524}", "\u{2500}".repeat(card_w - 2)),
+				&format!("{TEE_LEFT}{}{TEE_RIGHT}", horizontal(card_w - 2)),
 			);
 			out.push(line);
 		}
@@ -227,12 +236,12 @@ fn lines(
 		let mut top = Line::default();
 		top.push_styled(
 			p.border,
-			&format!("\u{256d}{}\u{256e}", "\u{2500}".repeat(card_w - 2)),
+			&format!("{TOP_LEFT}{}{TOP_RIGHT}", horizontal(card_w - 2)),
 		);
 		out.push(top);
 	} else {
 		let mut rule = Line::default();
-		rule.push_styled(accent, &"\u{2500}".repeat(card_w));
+		rule.push_styled(accent, &horizontal(card_w));
 		out.push(rule);
 	}
 
@@ -249,7 +258,7 @@ fn lines(
 		for (i, seg) in source_lines.iter().enumerate() {
 			let mut row = Line::default();
 			if i == 0 {
-				row.push_styled(accent, "\u{2503}");
+				row.push_styled(accent, &MARK.to_string());
 				row.push(" ");
 			} else {
 				row.push("  ");
@@ -282,7 +291,7 @@ fn lines(
 		for (i, t) in title_lines.iter().enumerate() {
 			let mut row = Line::default();
 			if !has_header && i == 0 {
-				row.push_styled(accent, "\u{2503}");
+				row.push_styled(accent, &MARK.to_string());
 				row.push(" ");
 			} else if !has_header {
 				row.push("  ");
@@ -364,8 +373,8 @@ fn lines(
 		if boxed {
 			let top_label = (above > 0).then(|| format!("\u{25b2} {above} above (PgUp)"));
 			let top = labelled_rule(
-				"\u{250c}",
-				"\u{2510}",
+				bc!(rb).char(),
+				bc!(bl).char(),
 				top_label.as_deref(),
 				inner,
 				p.border,
@@ -377,7 +386,7 @@ fn lines(
 		for (name_text, val_line) in all_detail_rows.iter().skip(start).take(visible_count) {
 			let mut row = Line::default();
 			if boxed {
-				row.push_styled(p.border, "\u{2502}");
+				row.push_styled(p.border, &VERTICAL.to_string());
 				row.push(" ");
 			}
 			let pad = label_w.saturating_sub(width(name_text)) + 2;
@@ -390,7 +399,7 @@ fn lines(
 					row.push(&" ".repeat(right_pad));
 				}
 				row.push(" ");
-				row.push_styled(p.border, "\u{2502}");
+				row.push_styled(p.border, &VERTICAL.to_string());
 			}
 			push_row(&mut out, row);
 		}
@@ -405,8 +414,8 @@ fn lines(
 			};
 			let bot_style = if below > 0 { p.warn } else { p.success };
 			let bot = labelled_rule(
-				"\u{2514}",
-				"\u{2518}",
+				bc!(tr).char(),
+				bc!(tl).char(),
 				bot_label.as_deref(),
 				inner,
 				if below > 0 { p.accent } else { p.border },
@@ -460,11 +469,11 @@ fn lines(
 						let mut row = Line::default();
 						if no_color {
 							let marker = if line_idx == 0 {
-								"\u{2503} \u{25b8} "
+								format!("{MARK} \u{25b8} ")
 							} else {
-								"\u{2503}   "
+								format!("{MARK}   ")
 							};
-							row.push(marker);
+							row.push(&marker);
 							row.push(seg);
 							if line_idx == 0 {
 								let gap = inner.saturating_sub(4 + width(seg) + 2);
@@ -472,7 +481,7 @@ fn lines(
 								row.push("\u{2713} ");
 							}
 						} else {
-							row.push_styled(p.selected_bar, "\u{2503}");
+							row.push_styled(p.selected_bar, &MARK.to_string());
 							row.push_styled(p.selected_row, " ");
 							row.push_styled(p.selected_row, seg);
 							if line_idx == 0 {
@@ -530,13 +539,13 @@ fn lines(
 				let mut top = Line::default();
 				top.push_styled(
 					accent,
-					&format!("\u{256d}{}\u{256e}", "\u{2500}".repeat(inner - 2)),
+					&format!("{TOP_LEFT}{}{TOP_RIGHT}", horizontal(inner - 2)),
 				);
 				push_row(&mut out, top);
 
 				let field_w = inner - 4;
 				let mut mid = Line::default();
-				mid.push_styled(accent, "\u{2502}");
+				mid.push_styled(accent, &VERTICAL.to_string());
 				mid.push(" ");
 				if shown.is_empty() {
 					if no_color {
@@ -566,18 +575,18 @@ fn lines(
 					mid.push(&" ".repeat(right_pad));
 				}
 				mid.push(" ");
-				mid.push_styled(accent, "\u{2502}");
+				mid.push_styled(accent, &VERTICAL.to_string());
 				push_row(&mut out, mid);
 
 				let mut bot = Line::default();
 				bot.push_styled(
 					accent,
-					&format!("\u{2570}{}\u{256f}", "\u{2500}".repeat(inner - 2)),
+					&format!("{BOTTOM_LEFT}{}{BOTTOM_RIGHT}", horizontal(inner - 2)),
 				);
 				push_row(&mut out, bot);
 			} else {
 				let mut row = Line::default();
-				row.push_styled(accent, "\u{2503}");
+				row.push_styled(accent, &MARK.to_string());
 				row.push(" ");
 				let field_w = inner.saturating_sub(3);
 				if shown.is_empty() {
@@ -685,7 +694,7 @@ fn lines(
 		let mut bot = Line::default();
 		bot.push_styled(
 			p.border,
-			&format!("\u{2570}{}\u{256f}", "\u{2500}".repeat(card_w - 2)),
+			&format!("{BOTTOM_LEFT}{}{BOTTOM_RIGHT}", horizontal(card_w - 2)),
 		);
 		out.push(bot);
 	}

@@ -31,6 +31,7 @@ tracing = "0.1"
 tracing-opentelemetry = "0.33.0"
 # For fixed coloring needs to be updated to https://github.com/tokio-rs/tracing/pull/3484
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+unicode-box-drawing = "0.4.2"
 unicode-width = "0.2"
 
 [profile.dev]

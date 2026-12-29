@@ -19,15 +19,18 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::{LookupSpan, SpanRef};
+use unicode_box_drawing::bc;
 
 const MAX_LABEL: usize = 28;
 const MIN_LABEL: usize = 14;
 const NARROW: usize = 60;
 const MAX_KINDS: usize = 4;
 
-const START: &str = "\u{256d}";
-const INSIDE: &str = "\u{2502}";
-const END: &str = "\u{2570}";
+const START: char = bc!(rb).char_round();
+const ACROSS: char = bc!(rl).char();
+const BRANCH: char = bc!(rbl).char();
+const INSIDE: char = bc!(tb).char();
+const END: char = bc!(tr).char_round();
 
 #[derive(Default)]
 struct Fields {
@@ -176,8 +179,8 @@ impl Page {
 		&self,
 		name: &Line,
 		level: Option<Level>,
-		depth: usize,
-		leaf: &str,
+		(depth, opened): (usize, usize),
+		leaf: char,
 		leaf_style: &str,
 	) -> Line {
 		let mut line = Line::default();
@@ -186,7 +189,7 @@ impl Page {
 			line.push(&" ".repeat(col.saturating_sub(name.width())))
 				.append(name)
 				.push(" ")
-				.push_styled(p.border, INSIDE)
+				.push_styled(p.border, &INSIDE.to_string())
 				.push(" ");
 		}
 		match level {
@@ -204,30 +207,44 @@ impl Page {
 				line.push("    ");
 			}
 		}
-		if depth > 0 {
-			for _ in 0..depth.saturating_sub(1) {
-				line.push_styled(p.border, INSIDE).push(" ");
+		if opened > 0 {
+			for _ in 0..depth - opened {
+				line.push_styled(p.border, &INSIDE.to_string()).push(" ");
 			}
-			line.push_styled(leaf_style, leaf).push(" ");
+			let corners = format!("{START}{}", format!("{ACROSS}{BRANCH}").repeat(opened - 1));
+			line.push_styled(leaf_style, &corners).push(" ");
+		} else if depth > 0 {
+			for _ in 0..depth - 1 {
+				line.push_styled(p.border, &INSIDE.to_string()).push(" ");
+			}
+			line.push_styled(leaf_style, &leaf.to_string()).push(" ");
 		}
 		line
 	}
 
+	/// The innermost `opened` of the `depth` spans open on this row, instead of `leaf`.
 	fn row(
 		&mut self,
 		name: Option<&Line>,
 		level: Option<Level>,
-		depth: usize,
-		leaf: &str,
+		(depth, opened): (usize, usize),
+		leaf: char,
 		leaf_style: &str,
 		text: &str,
 	) {
 		let most = self.cols.map_or(usize::MAX, |cols| (cols / 8).max(2));
 		let depth = depth.min(most);
+		let opened = opened.min(depth);
 		let empty = Line::default();
-		let start = self.start(name.unwrap_or(&empty), level, depth, leaf, leaf_style);
-		let cont_leaf = if leaf == END { " " } else { INSIDE };
-		let after = self.start(&empty, None, depth, cont_leaf, self.palette.border);
+		let start = self.start(
+			name.unwrap_or(&empty),
+			level,
+			(depth, opened),
+			leaf,
+			leaf_style,
+		);
+		let cont_leaf = if leaf == END { ' ' } else { INSIDE };
+		let after = self.start(&empty, None, (depth, 0), cont_leaf, self.palette.border);
 
 		let text = match name {
 			Some(name) if self.column().is_none() => {
@@ -295,35 +312,42 @@ impl<W> TreeLayer<W> {
 	}
 }
 
-/// Prints any ancestor spans that have not opened yet. Returns `(depth, last_just_opened)`.
-fn open<S>(page: &mut Page, scope: &[SpanRef<'_, S>], with_last: bool) -> (usize, bool)
+/// Marks the spans as open. Gives how many there are, and the labels of those that were not open.
+fn open<S>(scope: &[SpanRef<'_, S>]) -> (usize, Vec<Label>)
 where
 	S: for<'a> LookupSpan<'a>,
 {
-	let mut depth = 0usize;
-	let mut opened = false;
-	for (index, span) in scope.iter().enumerate() {
+	let mut depth = 0;
+	let mut opened = Vec::new();
+	for span in scope {
 		let extensions = span.extensions();
 		let Some(data) = extensions.get::<SpanData>() else {
 			continue;
 		};
 		depth += 1;
-		opened = !data.opened.swap(true, Ordering::Relaxed);
-		if opened && (with_last || index + 1 < scope.len()) {
-			let label = data.label();
-			let col = page.column().unwrap_or(MAX_LABEL);
-			let name =
-				label.render_line(page.palette, page.palette.subtle, page.palette.muted, col);
-			let rest = format_fields(page.palette, &label.log_fields());
-			let leaf_style = if data.failed.load(Ordering::Relaxed) {
-				page.palette.error
-			} else {
-				page.palette.accent
-			};
-			page.row(Some(&name), None, depth, START, leaf_style, &rest);
+		if !data.opened.swap(true, Ordering::Relaxed) {
+			opened.push(data.label());
 		}
 	}
 	(depth, opened)
+}
+
+/// Names the parents that open on the line of a span inside them, as they have no line of their own.
+fn format_parents(p: Palette, parents: &[Label]) -> String {
+	let mut out = String::new();
+	for (index, label) in parents.iter().enumerate() {
+		let mut line = Line::default();
+		line.push_styled(p.subtle, if index == 0 { "\u{2190}" } else { " \u{203a}" })
+			.push(" ")
+			.append(&label.render_line(p, p.subtle, p.muted, usize::MAX));
+		out.push_str(line.styled());
+		let fields = format_fields(p, &label.log_fields());
+		if !fields.is_empty() {
+			out.push_str("  ");
+			out.push_str(&fields);
+		}
+	}
+	out
 }
 
 impl<S, W> Layer<S> for TreeLayer<W>
@@ -391,7 +415,7 @@ where
 
 		let mut page = self.page();
 		let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-		let (depth, opened) = open(&mut page, &scope, false);
+		let (depth, opened) = open(&scope);
 		let col = page.column().unwrap_or(MAX_LABEL);
 		let mut extra = Vec::new();
 
@@ -405,7 +429,7 @@ where
 					data.failed.store(true, Ordering::Relaxed);
 				}
 				let label = data.map(SpanData::label).unwrap_or_default();
-				if opened {
+				if !opened.is_empty() {
 					extra = label.log_fields();
 				}
 				let line =
@@ -418,7 +442,7 @@ where
 				(Source::Target(meta.target()), line)
 			}
 		};
-		let again = !opened && last.as_ref() == Some(&source);
+		let again = opened.is_empty() && last.as_ref() == Some(&source);
 
 		let raw_msg = event_fields.message.trim_end();
 		let has_ansi = raw_msg.contains('\x1b');
@@ -453,29 +477,23 @@ where
 		event_fields.rest.extend(extra);
 		if !event_fields.rest.is_empty() {
 			let rest = format_fields(page.palette, &event_fields.rest);
-			let first = message.find('\n').unwrap_or(message.len());
-			let gap = if first == 0 { "" } else { "  " };
-			message.insert_str(first, &format!("{gap}{rest}"));
+			append_to_first_line(&mut message, &rest);
+		}
+		if let Some((_, parents @ [_, ..])) = opened.split_last() {
+			append_to_first_line(&mut message, &format_parents(page.palette, parents));
 		}
 
-		let (leaf, leaf_style) = if opened {
-			(
-				START,
-				if level == Level::ERROR {
-					page.palette.error
-				} else {
-					page.palette.accent
-				},
-			)
-		} else {
-			(INSIDE, page.palette.border)
+		let leaf_style = match level {
+			_ if opened.is_empty() => page.palette.border,
+			Level::ERROR => page.palette.error,
+			_ => page.palette.accent,
 		};
 
 		page.row(
 			(!again).then_some(&name),
 			Some(level),
-			depth,
-			leaf,
+			(depth, opened.len()),
+			INSIDE,
 			leaf_style,
 			&message,
 		);
@@ -595,7 +613,7 @@ where
 		let mut page = self.page();
 		let scope: Vec<_> = span.scope().from_root().collect();
 		let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-		let (depth, _) = open(&mut page, &scope, true);
+		let (depth, _) = open(&scope);
 		let source = Source::Span(id);
 		let col = page.column().unwrap_or(MAX_LABEL);
 		let name = label.render_line(page.palette, page.palette.subtle, page.palette.muted, col);
@@ -635,7 +653,7 @@ where
 		page.row(
 			(!again).then_some(&name),
 			None,
-			depth,
+			(depth, 0),
 			END,
 			leaf_style,
 			&text,
@@ -643,6 +661,12 @@ where
 		*last = None;
 		let _ = self.writer.make_writer().write_all(page.out.as_bytes());
 	}
+}
+
+fn append_to_first_line(message: &mut String, text: &str) {
+	let first = message.find('\n').unwrap_or(message.len());
+	let gap = if first == 0 { "" } else { "  " };
+	message.insert_str(first, &format!("{gap}{text}"));
 }
 
 fn plain_lines(text: &str) -> String {
@@ -775,36 +799,33 @@ mod tests {
 		assert!(!text.contains('\x1b'));
 		let lines: Vec<&str> = text.lines().collect();
 		assert!(
-			lines[0].contains("deploying prod-eu \u{2502}     \u{256d}"),
-			"{lines:?}"
-		);
-		assert!(
-			lines[1]
-				.contains("building openssl-3.6.0 \u{2502} INF \u{2502} \u{256d} first  on=b-01"),
+			lines[0].contains(
+				"building openssl-3.6.0 \u{2502} INF \u{256d}\u{2500}\u{252c} first  on=b-01  \u{2190} deploying prod-eu"
+			),
 			"{lines:?}"
 		);
 		// Second line from same span does NOT repeat the span name!
 		assert!(
-			!lines[2].contains("openssl-3.6.0")
-				&& lines[2].contains("INF \u{2502} \u{2502} second  size=2"),
+			!lines[1].contains("openssl-3.6.0")
+				&& lines[1].contains("INF \u{2502} \u{2502} second  size=2"),
 			"{lines:?}"
 		);
-		assert!(lines[3].contains("\u{2502} \u{2502} line"), "{lines:?}");
+		assert!(lines[2].contains("\u{2502} \u{2502} line"), "{lines:?}");
 		// Context switch to `two` re-prints the left column.
 		assert!(
-			lines[4]
+			lines[3]
 				.contains("building rustc-1.88.0 \u{2502} WRN \u{2502} \u{256d} compiler warning"),
 			"{lines:?}"
 		);
 		// Switch back to `one` re-prints its name and marks ERR.
 		assert!(
-			lines[5].contains("building openssl-3.6.0 \u{2502} ERR \u{2502} \u{2502} third"),
+			lines[4].contains("building openssl-3.6.0 \u{2502} ERR \u{2502} \u{2502} third"),
 			"{lines:?}"
 		);
 		// Closing `one` immediately after its own line omits repeated name and shows failure.
 		assert!(
-			!lines[6].contains("openssl-3.6.0")
-				&& lines[6].contains("\u{2502} \u{2570} \u{2717} failed after"),
+			!lines[5].contains("openssl-3.6.0")
+				&& lines[5].contains("\u{2502} \u{2570} \u{2717} failed after"),
 			"{lines:?}"
 		);
 		// Closing `host` includes the child tally (`building 2 (1 failed)`).
@@ -813,6 +834,117 @@ mod tests {
 				&& lines.last().unwrap().contains("building 2 (1 failed)"),
 			"{lines:?}"
 		);
+	}
+
+	/// The rows without the padding of the left column, and without times.
+	fn rows(text: &str) -> Vec<String> {
+		let row = |line: &str| {
+			let line = line.trim_start();
+			let time = line.find(" in ").or(line.find(" after "));
+			let Some(at) = time.filter(|_| line.contains('\u{2570}')) else {
+				return line.to_owned();
+			};
+			let rest = line[at..]
+				.find(" \u{b7} ")
+				.map_or("", |rest| &line[at + rest..]);
+			format!("{}{rest}", &line[..at])
+		};
+		text.lines().map(row).collect()
+	}
+
+	#[test]
+	fn silent_parents_open_on_the_first_line_inside_them() {
+		let text = capture(ColorMode::None, Some(120), || {
+			let deploy = info_span!("deploying", host = "edgeworth", hosts = 2);
+			let system = info_span!(parent: &deploy, "building system", host = "edgeworth");
+			system.in_scope(|| info!("building"));
+			let eval = info_span!(parent: &system, "evaluating", host = "edgeworth");
+			let config = info_span!(parent: &eval, "nixos config evaluation");
+			config.in_scope(|| {
+				warn!("unknown nix result: 109");
+				warn!("unknown progress report\nsecond line");
+			});
+		});
+		assert_eq!(
+			rows(&text),
+			[
+				"building system edgeworth │ INF ╭─┬ building  ← deploying edgeworth  hosts=2",
+				"nixos config evaluation │ WRN │ │ ╭─┬ unknown nix result: 109  ← evaluating edgeworth",
+				"│ WRN │ │ │ │ unknown progress report",
+				"│     │ │ │ │ second line",
+				"│     │ │ │ ╰ done",
+				"evaluating edgeworth │     │ │ ╰ done",
+				"building system edgeworth │     │ ╰ done",
+				"deploying edgeworth │     ╰ done",
+			],
+			"{text}"
+		);
+	}
+
+	#[test]
+	fn interleaved_children_open_only_what_is_new() {
+		let text = capture(ColorMode::None, Some(120), || {
+			let deploy = info_span!("deploying", fleet = "prod");
+			let host = |host| info_span!(parent: &deploy, "evaluating", host);
+			let (a, b) = (host("a"), host("b"));
+			let one = info_span!(parent: &a, "building", drv = "zlib", on = "build-01");
+			let two = info_span!(parent: &b, "building", drv = "curl");
+			one.in_scope(|| info!("one"));
+			two.in_scope(|| info!("two"));
+			one.in_scope(|| error!("broken"));
+			b.in_scope(|| info!("from the parent"));
+			drop((one, two));
+		});
+		assert_eq!(
+			rows(&text),
+			[
+				"building zlib │ INF ╭─┬─┬ one  on=build-01  ← deploying prod › evaluating a",
+				"building curl │ INF │ ╭─┬ two  ← evaluating b",
+				"building zlib │ ERR │ │ │ broken",
+				"evaluating b │ INF │ │ from the parent",
+				"building zlib │     │ │ ╰ ✗ failed",
+				"building curl │     │ │ ╰ done",
+				"evaluating b │     │ ╰ done",
+				"evaluating a │     │ ╰ done · building 1 (1 failed)",
+				"deploying prod │     ╰ done · evaluating 2 · building 2 (1 failed)",
+			],
+			"{text}"
+		);
+	}
+
+	#[test]
+	fn a_span_without_any_line_draws_nothing() {
+		let text = capture(ColorMode::None, Some(120), || {
+			let deploy = info_span!("deploying", host = "a");
+			info_span!(parent: &deploy, "probing", target = "b").in_scope(|| ());
+			info_span!(parent: &deploy, "probing", target = "c").in_scope(|| ());
+			deploy.in_scope(|| info!("ready"));
+			drop(deploy);
+			let silent = info_span!("outer");
+			info_span!(parent: &silent, "inner").in_scope(|| ());
+		});
+		assert_eq!(
+			rows(&text),
+			["deploying a │ INF ╭ ready", "│     ╰ done · probing 2"],
+			"{text}"
+		);
+	}
+
+	#[test]
+	fn narrow_and_deep_chains_stay_in_the_terminal() {
+		let log = || {
+			let spans: Vec<_> = (0..12).fold(Vec::new(), |mut spans, i| {
+				let parent = spans.last().and_then(tracing::Span::id);
+				spans.push(info_span!(parent: parent, "level", at = format!("n{i}")));
+				spans
+			});
+			spans[11].in_scope(|| info!("deep"));
+		};
+		for cols in [30, 45, 80, 120] {
+			let text = capture(ColorMode::None, Some(cols), log);
+			assert!(text.contains("╭─┬"), "{text}");
+			assert!(text.lines().all(|line| width(line) <= cols), "{text}");
+		}
 	}
 
 	#[test]

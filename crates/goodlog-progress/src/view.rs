@@ -6,6 +6,7 @@ use goodlog_terminal::label::shorten_store_paths;
 use goodlog_terminal::style::Palette;
 use goodlog_terminal::text::{ellipsis, width};
 use goodlog_terminal::{Line, Size};
+use unicode_box_drawing::bc;
 
 use crate::{Bar, Bars, State};
 
@@ -13,6 +14,12 @@ const MAX_BARS: usize = 30;
 /// Up to here discrete counts (`6/16`, `1/4`) are shown beside the bar; larger unitless lengths
 /// show only the bar with no percent number.
 const COUNTABLE: u64 = 99;
+const VERTICAL: char = bc!(tb).char();
+const HORIZONTAL: char = bc!(rl).char();
+const CHILD: char = bc!(trb).char();
+const LAST_CHILD: char = bc!(tr).char_round();
+const FILLED: char = bc!(rrll).char();
+const HALF_FILLED: char = bc!(ll).char();
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// Monotonic label column width so columns don't jitter horizontally as items arrive/leave.
@@ -245,11 +252,14 @@ fn connect(
 		} else {
 			let base = parent.map_or("", |p| started[&p].as_str());
 			if is_last {
-				(format!("{base}\u{2570}\u{2500}"), format!("{base}  "))
+				(
+					format!("{base}{LAST_CHILD}{HORIZONTAL}"),
+					format!("{base}  "),
+				)
 			} else {
 				(
-					format!("{base}\u{251c}\u{2500}"),
-					format!("{base}\u{2502} "),
+					format!("{base}{CHILD}{HORIZONTAL}"),
+					format!("{base}{VERTICAL} "),
 				)
 			}
 		};
@@ -357,7 +367,7 @@ fn header_line(
 		return line;
 	}
 
-	line.push_styled(p.border, "\u{2500}\u{2500} ");
+	line.push_styled(p.border, &format!("{HORIZONTAL}{HORIZONTAL} "));
 	line.push_styled(p.accent, &spinner.to_string());
 	line.push(" ");
 	line.push_styled(p.muted, &elapsed_str);
@@ -442,7 +452,7 @@ fn header_line(
 	let rem = cols.saturating_sub(line.width() + 1);
 	if rem >= 2 {
 		line.push(" ");
-		line.push_styled(p.border, &"\u{2500}".repeat(rem));
+		line.push_styled(p.border, &repeat(HORIZONTAL, rem));
 	}
 	line
 }
@@ -475,8 +485,8 @@ fn overflow_line(list: &[Bar], hidden: &[usize], cols: usize, p: Palette) -> Lin
 		line.push_styled(p.muted, &ellipsis(&format!("+{}", hidden.len()), cols));
 		return line;
 	}
-	let prefix = "\u{2570}\u{2500}";
-	let room = cols.saturating_sub(width(prefix));
+	let prefix = format!("{LAST_CHILD}{HORIZONTAL}");
+	let room = cols.saturating_sub(width(&prefix));
 	let full = if detail.is_empty() {
 		format!("\u{00b7}\u{00b7}\u{00b7} +{} more", hidden.len())
 	} else {
@@ -487,7 +497,7 @@ fn overflow_line(list: &[Bar], hidden: &[usize], cols: usize, p: Palette) -> Lin
 	} else {
 		ellipsis(&format!("+{} more", hidden.len()), room)
 	};
-	line.push_styled(p.border, prefix);
+	line.push_styled(p.border, &prefix);
 	line.push_styled(p.muted, &text);
 	line
 }
@@ -910,15 +920,19 @@ fn push_bar(
 	};
 
 	if full > 0 || has_half {
-		let mut filled = "\u{2501}".repeat(full);
+		let mut filled = repeat(FILLED, full);
 		if has_half {
-			filled.push('\u{2578}');
+			filled.push(HALF_FILLED);
 		}
 		line.push_styled(fill_style, &filled);
 	}
 	if empty > 0 {
-		line.push_styled(p.track_empty, &"\u{2500}".repeat(empty));
+		line.push_styled(p.track_empty, &repeat(HORIZONTAL, empty));
 	}
+}
+
+fn repeat(c: char, times: usize) -> String {
+	std::iter::repeat_n(c, times).collect()
 }
 
 /// The message, unless it only repeats the span's label.

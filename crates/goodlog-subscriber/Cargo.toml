@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 goodlog-terminal.workspace = true
 tracing-subscriber.workspace = true
+unicode-box-drawing.workspace = true
 
 # Tokio-console
 console-subscriber = { workspace = true, optional = true }

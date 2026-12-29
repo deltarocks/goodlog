@@ -603,6 +603,7 @@ dependencies = [
  "goodlog-terminal",
  "tracing",
  "tracing-subscriber",
+ "unicode-box-drawing",
 ]
 
 [[package]]
@@ -613,6 +614,7 @@ dependencies = [
  "nix",
  "thiserror",
  "tokio",
+ "unicode-box-drawing",
 ]
 
 [[package]]
@@ -633,6 +635,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "unicode-box-drawing",
 ]
 
 [[package]]
@@ -2225,6 +2228,12 @@ name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
+name = "unicode-box-drawing"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5beb1cff4074c4eea51f4c5fd9206d1791b7a5aa5e55e1a5bd5b6d7de679bb53"
 
 [[package]]
 name = "unicode-ident"
