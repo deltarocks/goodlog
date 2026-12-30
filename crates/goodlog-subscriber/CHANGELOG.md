@@ -2,6 +2,14 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.1.3] 2026-12-30
+
+### Dependencies
+
+- Updated `goodlog-progress` to 0.1.3
+- Updated `goodlog-terminal` to 0.1.3
+- Updated `opentelemetry-exporter-env` to 0.1.1
+
 ## [v0.1.2] 2026-12-30
 
 ### Added features

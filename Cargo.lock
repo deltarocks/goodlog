@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "goodlog-progress"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "goodlog-terminal",
  "tracing",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "goodlog-prompt"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "goodlog-terminal",
  "nix",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "goodlog-subscriber"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "goodlog-terminal"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nix",
  "unicode-width",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-exporter-env"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "http",
